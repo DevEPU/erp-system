@@ -194,6 +194,17 @@ exports.createWorkOrder = async (req, res) => {
         await connection.beginTransaction();
         const { date, parent_product_id, target_qty, note, materials, sales_order_id, target_warehouse_id, department_id, tipe_barang_jadi, planning_produksi_id } = req.body;
 
+        if (planning_produksi_id) {
+            const [[proRow]] = await connection.execute('SELECT status FROM planning_produksi WHERE id = ?', [planning_produksi_id]);
+            if (proRow && (proRow.status === 'Waiting for Approval' || proRow.status === 'Rejected')) {
+                await connection.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: `MPP masih berstatus '${proRow.status}' dan belum disetujui untuk dibuatkan Work Order.`
+                });
+            }
+        }
+
         const reference = await exports.generateWOReference(connection);
 
         const [woResult] = await connection.execute(
@@ -986,6 +997,15 @@ exports.startWorkOrder = async (req, res) => {
         const [mpps] = await connection.execute(
             `SELECT * FROM planning_produksi WHERE wo_id = ? AND status != 'Selesai'`, [id]
         );
+
+        const blockedMpp = mpps.find(m => m.status === 'Waiting for Approval' || m.status === 'Rejected');
+        if (blockedMpp) {
+            await connection.rollback();
+            return res.status(400).json({
+                success: false,
+                message: `MPP ${blockedMpp.pro_code} masih berstatus '${blockedMpp.status}', tidak dapat memulai produksi.`
+            });
+        }
 
         const machineIds = new Set();
         for (const mpp of mpps) {

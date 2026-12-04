@@ -525,8 +525,11 @@ export default function WorkOrderPage() {
           ];
         }
       }
-      setProList(list);
-      setFilteredProList(list); // initially show all if no Order Sheet is selected
+      const approvedList = list.filter(
+        (m: any) => m.status !== "Waiting for Approval" && m.status !== "Rejected"
+      );
+      setProList(approvedList);
+      setFilteredProList(approvedList); // initially show all approved MPPs if no Order Sheet is selected
     } catch (err) {
       console.error("Error fetching MPP:", err);
     }

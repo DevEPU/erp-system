@@ -1,4 +1,17 @@
 const db = require('../config/db');
+const approvalService = require('../services/approvalService');
+
+async function getActiveMppApprovalRule(connection) {
+    const [rows] = await connection.execute(
+        `SELECT ar.*, t.id as type_id
+         FROM approval_rules ar
+         JOIN approval_types t ON ar.approval_types_id = t.id
+         WHERE (t.approval_code = 'MPP' OR t.target_table = 'planning_produksi')
+         AND ar.is_active = 1
+         LIMIT 1`
+    );
+    return rows.length > 0 ? rows[0] : null;
+}
 
 // Utility for BigInt serialization
 const serialize = (data) => {
@@ -68,7 +81,9 @@ exports.getPlanningProduksi = async (req, res) => {
                    COALESCE(po_stats.po_count, 0) as po_count,
                    COALESCE(po_stats.wip_count, 0) as wip_count,
                    COALESCE(po_stats.repair_count, 0) as repair_count,
-                   COALESCE(po_stats.verified_count, 0) as verified_count
+                   COALESCE(po_stats.verified_count, 0) as verified_count,
+                   COALESCE(mcr_stats.pending_change_count, 0) as pending_change_count,
+                   COALESCE(mcr_stats.pending_emergency_count, 0) as pending_emergency_count
             FROM planning_produksi pro
             LEFT JOIN order_sheets os ON pro.order_sheet_id = os.id
             LEFT JOIN customers c ON os.customer_id = c.id
@@ -102,6 +117,14 @@ exports.getPlanningProduksi = async (req, res) => {
                 FROM production_outputs
                 GROUP BY pro_id
             ) po_stats ON pro.id = po_stats.pro_id
+            LEFT JOIN (
+                SELECT mcr.pro_id,
+                       SUM(CASE WHEN mcr.status = 'Pending' AND mcr.is_emergency = 0 THEN 1 ELSE 0 END) as pending_change_count,
+                       SUM(CASE WHEN mcr.status = 'Emergency_Applied' OR (mcr.is_emergency = 1 AND ar.status = 'pending') THEN 1 ELSE 0 END) as pending_emergency_count
+                FROM mpp_change_requests mcr
+                LEFT JOIN approval_requests ar ON ar.requestable_type = 'Modules\\\\Manufacturing\\\\Entities\\\\MPPChangeRequest' AND ar.requestable_id = mcr.id
+                GROUP BY mcr.pro_id
+            ) mcr_stats ON pro.id = mcr_stats.pro_id
         `;
         let params = [];
         let conditions = [];
@@ -120,8 +143,10 @@ exports.getPlanningProduksi = async (req, res) => {
 
         const mappedRows = rows.map(pro => {
             let computedStatus = 'Menunggu WO';
-            
-            if (pro.wo_id) {
+
+            if (pro.status === 'Waiting for Approval' || pro.status === 'Rejected' || pro.status === 'Pause') {
+                computedStatus = pro.status;
+            } else if (pro.wo_id) {
                 const totalRequired = Number(pro.wo_total_required || 0);
                 const totalIssued = Number(pro.wo_total_issued || 0);
                 const totalReceived = Number(pro.total_received || 0);
@@ -151,6 +176,7 @@ exports.getPlanningProduksi = async (req, res) => {
             
             return {
                 ...pro,
+                raw_status: pro.status,
                 status: computedStatus
             };
         });
@@ -170,6 +196,7 @@ exports.createPlanningProduksi = async (req, res) => {
     const connection = await db.getConnection();
     try {
         await connection.beginTransaction();
+        const userId = req.user?.id || req.user?.userId || req.body.user_id || 1;
         const { 
             wo_id, 
             order_sheet_id, 
@@ -184,19 +211,27 @@ exports.createPlanningProduksi = async (req, res) => {
             downtime_reason,
             target_qty, 
             start_date, 
-            end_date 
+            end_date,
+            skip_approval
         } = req.body;
 
-        if ((!wo_id && !order_sheet_id && !product_id) || !target_qty || !start_date || !end_date) {
+        const todayStr = new Date().toISOString().slice(0, 10);
+        const effStartDate = start_date || (wo_id ? todayStr : null);
+        const effEndDate = end_date || (wo_id ? todayStr : null);
+
+        if ((!wo_id && !order_sheet_id && !product_id) || !target_qty || !effStartDate || !effEndDate) {
+            await connection.rollback();
             return res.status(400).json({ message: 'Product ID, Order Sheet ID, or Work Order ID, target quantity, start date and end date are required' });
         }
 
         const proCode = await generatePROReference(connection);
+        const activeMppRule = (!wo_id && !skip_approval) ? await getActiveMppApprovalRule(connection) : null;
+        let initialStatus = activeMppRule ? 'Waiting for Approval' : 'Rencana';
 
-        await connection.execute(
+        const [insResult] = await connection.execute(
             `INSERT INTO planning_produksi 
                 (pro_code, wo_id, order_sheet_id, product_id, mold_id, machine_id, operator_name, operator_lead, shift, shift_hours, uph_used, downtime_reason, target_qty, actual_qty, start_date, end_date, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'Rencana', NOW(), NOW())`,
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NOW(), NOW())`,
             [
                 proCode, 
                 wo_id || null, 
@@ -211,16 +246,46 @@ exports.createPlanningProduksi = async (req, res) => {
                 uph_used || null,
                 downtime_reason || null,
                 target_qty, 
-                start_date, 
-                end_date
+                effStartDate, 
+                effEndDate,
+                initialStatus
             ]
         );
+        const newProId = insResult.insertId;
+
+        let requiresApproval = false;
+        let approvalId = null;
+
+        if (activeMppRule) {
+            const approval = await approvalService.createRequest(
+                'Modules\\Manufacturing\\Entities\\MPP',
+                newProId,
+                activeMppRule.type_id,
+                Number(target_qty || 0),
+                userId,
+                connection,
+                { syncPendingStatus: true }
+            );
+            if (approval.status === 'pending') {
+                requiresApproval = true;
+                approvalId = approval.id;
+                initialStatus = 'Waiting for Approval';
+            } else {
+                initialStatus = 'Rencana';
+                await connection.execute('UPDATE planning_produksi SET status = "Rencana" WHERE id = ?', [newProId]);
+            }
+        }
 
         await connection.commit();
         return res.status(201).json({
             success: true,
-            message: 'Planning Produksi (PrO) created successfully',
-            pro_code: proCode
+            requires_approval: requiresApproval,
+            approval_id: approvalId,
+            message: requiresApproval
+                ? `MPP ${proCode} berhasil dibuat dan menunggu persetujuan (Approval Request).`
+                : 'Planning Produksi (PrO) created successfully',
+            pro_code: proCode,
+            data: { id: newProId, pro_code: proCode, status: initialStatus }
         });
 
     } catch (error) {
@@ -362,6 +427,16 @@ exports.getPlanningProduksiById = async (req, res) => {
             materialIssuances = miRows;
         }
 
+        // Fetch MPP change & emergency audit requests
+        const [changeRequests] = await db.query(`
+            SELECT mcr.*, u.name as requester_name, ar.status as approval_status, ar.request_mode
+            FROM mpp_change_requests mcr
+            LEFT JOIN users u ON mcr.created_by = u.id
+            LEFT JOIN approval_requests ar ON ar.requestable_type = 'Modules\\\\Manufacturing\\\\Entities\\\\MPPChangeRequest' AND ar.requestable_id = mcr.id
+            WHERE mcr.pro_id = ?
+            ORDER BY mcr.id DESC
+        `, [id]);
+
         return res.json({
             success: true,
             data: {
@@ -370,7 +445,8 @@ exports.getPlanningProduksiById = async (req, res) => {
                 bomMaterials: serialize(bomMaterials),
                 materialIssuances: serialize(materialIssuances),
                 vendorClaims: serialize(vendorClaims),
-                replacements: serialize(replacements)
+                replacements: serialize(replacements),
+                changeRequests: serialize(changeRequests)
             }
         });
     } catch (error) {
@@ -382,80 +458,230 @@ exports.getPlanningProduksiById = async (req, res) => {
 
 exports.updatePlanningProduksi = async (req, res) => {
     const { id } = req.params;
-    const { status, operator_name, machine_id, shift, shift_hours, uph_used, downtime_reason, target_qty, order_sheet_id, product_id, mold_id } = req.body;
+    const {
+        status, operator_name, operator_lead, machine_id, shift, shift_hours,
+        uph_used, downtime_reason, target_qty, order_sheet_id, product_id, mold_id,
+        start_date, end_date,
+        is_emergency, action_mode, downtime_category, reason, emergency_reason,
+        set_old_machine_maintenance, skip_approval
+    } = req.body;
+
+    const userId = req.user?.id || req.user?.userId || req.body.user_id || 1;
+    const connection = await db.getConnection();
 
     try {
-        const [rows] = await db.execute('SELECT * FROM planning_produksi WHERE id = ?', [id]);
+        await connection.beginTransaction();
+
+        const [rows] = await connection.execute('SELECT * FROM planning_produksi WHERE id = ?', [id]);
         if (rows.length === 0) {
+            await connection.rollback();
             return res.status(404).json({ message: 'Planning Produksi not found' });
         }
+        const currentPro = rows[0];
 
-        let query = 'UPDATE planning_produksi SET ';
-        let params = [];
-        let updates = [];
+        const emergencyFlag = Boolean(is_emergency) || action_mode === 'emergency';
+        const isPauseAction = status === 'Pause' || action_mode === 'pause';
+        const effectiveReason = (emergency_reason || reason || downtime_reason || '').trim();
 
-        if (status !== undefined) {
-            updates.push('status = ?');
-            params.push(status);
-        }
-        if (operator_name !== undefined) {
-            updates.push('operator_name = ?');
-            params.push(operator_name);
-        }
-        if (req.body.operator_lead !== undefined) {
-            updates.push('operator_lead = ?');
-            params.push(req.body.operator_lead);
-        }
-        if (machine_id !== undefined) {
-            updates.push('machine_id = ?');
-            params.push(machine_id);
-        }
-        if (shift !== undefined) {
-            updates.push('shift = ?');
-            params.push(shift);
-        }
-        if (shift_hours !== undefined) {
-            updates.push('shift_hours = ?');
-            params.push(shift_hours);
-        }
-        if (uph_used !== undefined) {
-            updates.push('uph_used = ?');
-            params.push(uph_used);
-        }
-        if (downtime_reason !== undefined) {
-            updates.push('downtime_reason = ?');
-            params.push(downtime_reason);
-        }
-        if (target_qty !== undefined) {
-            updates.push('target_qty = ?');
-            params.push(target_qty);
-        }
-        if (order_sheet_id !== undefined) {
-            updates.push('order_sheet_id = ?');
-            params.push(order_sheet_id);
-        }
-        if (product_id !== undefined) {
-            updates.push('product_id = ?');
-            params.push(product_id);
-        }
-        if (mold_id !== undefined) {
-            updates.push('mold_id = ?');
-            params.push(mold_id);
-        }
+        const buildFieldUpdates = () => {
+            const updates = [];
+            const params = [];
+            const changePayload = {};
+            const fieldEntries = [
+                ['status', status],
+                ['operator_name', operator_name],
+                ['operator_lead', operator_lead],
+                ['machine_id', machine_id],
+                ['shift', shift],
+                ['shift_hours', shift_hours],
+                ['uph_used', uph_used],
+                ['downtime_reason', downtime_reason !== undefined ? downtime_reason : (effectiveReason || undefined)],
+                ['target_qty', target_qty],
+                ['order_sheet_id', order_sheet_id],
+                ['product_id', product_id],
+                ['mold_id', mold_id],
+                ['start_date', start_date],
+                ['end_date', end_date]
+            ];
+            for (const [col, val] of fieldEntries) {
+                if (val !== undefined) {
+                    updates.push(`\`${col}\` = ?`);
+                    params.push(val);
+                    changePayload[col] = val;
+                }
+            }
+            return { updates, params, changePayload };
+        };
 
-        if (updates.length === 0) {
+        const { updates, params, changePayload } = buildFieldUpdates();
+
+        if (updates.length === 0 && !isPauseAction) {
+            await connection.rollback();
             return res.status(400).json({ message: 'No fields to update' });
         }
 
-        query += updates.join(', ') + ', updated_at = NOW() WHERE id = ?';
-        params.push(id);
+        // Helper to generate MCR reference
+        const genRequestNo = (prefix = 'MCR') => {
+            const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+            const rand = Math.floor(1000 + Math.random() * 9000);
+            return `${prefix}-${todayStr}-${rand}`;
+        };
 
-        await db.execute(query, params);
+        // PATH A: Emergency Override OR Safety/Breakdown Pause (NEVER blocked!)
+        if (isPauseAction || emergencyFlag) {
+            if (emergencyFlag && !effectiveReason) {
+                await connection.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: 'Alasan kendala / kejadian darurat wajib diisi untuk menggunakan Mode Darurat.'
+                });
+            }
+
+            if (updates.length > 0) {
+                params.push(id);
+                await connection.execute(
+                    `UPDATE planning_produksi SET ${updates.join(', ')}, updated_at = NOW() WHERE id = ?`,
+                    params
+                );
+            }
+
+            if (set_old_machine_maintenance && currentPro.machine_id) {
+                await connection.execute(
+                    `UPDATE machines SET status = 'Maintenance', updated_at = NOW() WHERE code = ? OR id = ?`,
+                    [currentPro.machine_id, currentPro.machine_id]
+                );
+            }
+
+            const reqNo = genRequestNo(emergencyFlag ? 'EMRG' : 'PAUSE');
+            const [crIns] = await connection.execute(
+                `INSERT INTO mpp_change_requests
+                    (pro_id, request_number, pro_code, change_type, is_emergency, downtime_category, reason, old_data, change_data, status, created_by, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Emergency_Applied', ?, NOW(), NOW())`,
+                [
+                    id,
+                    reqNo,
+                    currentPro.pro_code,
+                    isPauseAction ? 'pause' : 'emergency',
+                    emergencyFlag ? 1 : 0,
+                    downtime_category || (isPauseAction ? 'Pause Produksi' : 'Darurat Lapangan'),
+                    effectiveReason || 'Penghentian sementara produksi',
+                    JSON.stringify(currentPro),
+                    JSON.stringify(changePayload),
+                    userId
+                ]
+            );
+
+            let postApprovalCreated = false;
+            if (emergencyFlag) {
+                const activeRule = await getActiveMppApprovalRule(connection);
+                if (activeRule) {
+                    const appr = await approvalService.createRequest(
+                        'Modules\\Manufacturing\\Entities\\MPPChangeRequest',
+                        crIns.insertId,
+                        activeRule.type_id,
+                        Number(target_qty || currentPro.target_qty || 0),
+                        userId,
+                        connection,
+                        {
+                            requestMode: 'post_approval',
+                            notesMetadata: {
+                                is_emergency: true,
+                                downtime_category: downtime_category || 'Darurat Lapangan',
+                                reason: effectiveReason
+                            }
+                        }
+                    );
+                    postApprovalCreated = appr.status === 'pending';
+                }
+            }
+
+            await connection.commit();
+            return res.json({
+                success: true,
+                emergency_applied: emergencyFlag,
+                requires_post_approval: postApprovalCreated,
+                request_number: reqNo,
+                message: emergencyFlag
+                    ? `Perubahan darurat (${reqNo}) LANGSUNG DITERAPKAN ke jadwal produksi.${postApprovalCreated ? ' Tiket Pengesahan Darurat (Post-Approval) telah dikirim ke atasan.' : ''}`
+                    : `Produksi berhasil di-Pause (${reqNo}).`
+            });
+        }
+
+        // PATH B: Normal Edit — check if MPP Approval Rule is active
+        const activeRule = !skip_approval ? await getActiveMppApprovalRule(connection) : null;
+        const canEditDirectly = !activeRule || currentPro.status === 'Waiting for Approval' || currentPro.status === 'Rejected';
+
+        if (!canEditDirectly) {
+            const reqNo = genRequestNo('MCR');
+            const [crIns] = await connection.execute(
+                `INSERT INTO mpp_change_requests
+                    (pro_id, request_number, pro_code, change_type, is_emergency, downtime_category, reason, old_data, change_data, status, created_by, created_at, updated_at)
+                 VALUES (?, ?, ?, 'edit', 0, ?, ?, ?, ?, 'Pending', ?, NOW(), NOW())`,
+                [
+                    id,
+                    reqNo,
+                    currentPro.pro_code,
+                    downtime_category || 'Perubahan Terencana',
+                    effectiveReason || 'Pengajuan perubahan jadwal/alokasi MPP',
+                    JSON.stringify(currentPro),
+                    JSON.stringify(changePayload),
+                    userId
+                ]
+            );
+
+            const appr = await approvalService.createRequest(
+                'Modules\\Manufacturing\\Entities\\MPPChangeRequest',
+                crIns.insertId,
+                activeRule.type_id,
+                Number(target_qty || currentPro.target_qty || 0),
+                userId,
+                connection
+            );
+
+            if (appr.status === 'pending') {
+                await connection.commit();
+                return res.json({
+                    success: true,
+                    requires_approval: true,
+                    request_number: reqNo,
+                    message: `Perubahan MPP diajukan (${reqNo}) dan menunggu persetujuan atasan. Jika kondisi darurat di lapangan, gunakan opsi Mode Darurat (Emergency Override).`
+                });
+            } else {
+                await approvalService.applyMppChange(connection, crIns.insertId);
+                await connection.execute('UPDATE mpp_change_requests SET status = "Approved", updated_at = NOW() WHERE id = ?', [crIns.insertId]);
+                await connection.commit();
+                return res.json({
+                    success: true,
+                    requires_approval: false,
+                    message: 'Perubahan MPP otomatis disetujui dan langsung diterapkan.'
+                });
+            }
+        }
+
+        // PATH C: Direct Update (no active rule, or still draft waiting approval)
+        params.push(id);
+        await connection.execute(
+            `UPDATE planning_produksi SET ${updates.join(', ')}, updated_at = NOW() WHERE id = ?`,
+            params
+        );
+        await connection.commit();
         return res.json({ success: true, message: 'Planning Produksi updated successfully' });
 
     } catch (error) {
+        await connection.rollback();
         res.status(500).json({ message: error.message });
+    } finally {
+        connection.release();
     }
+};
+
+exports.pausePlanningProduksi = async (req, res) => {
+    req.body = {
+        ...req.body,
+        status: 'Pause',
+        action_mode: 'pause'
+    };
+    return exports.updatePlanningProduksi(req, res);
 };
 
 // Helper to add stock in a warehouse and update products table

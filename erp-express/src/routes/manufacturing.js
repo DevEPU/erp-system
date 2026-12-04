@@ -65,6 +65,7 @@ router.get('/planning-produksi', auth, productionController.getPlanningProduksi)
 router.get('/planning-produksi/:id', auth, productionController.getPlanningProduksiById);
 router.post('/planning-produksi', auth, productionController.createPlanningProduksi);
 router.put('/planning-produksi/:id', auth, productionController.updatePlanningProduksi);
+router.post('/planning-produksi/:id/pause', auth, productionController.pausePlanningProduksi);
 router.delete('/planning-produksi/:id', auth, productionController.deletePlanningProduksi);
 
 // Realisasi Output Produksi & QC Gate

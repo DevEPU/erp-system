@@ -41,9 +41,8 @@ export default function ApprovalRequestPage() {
   const monthParam = searchParams.get("month");
   const yearParam = searchParams.get("year");
 
-  const [activeTab, setActiveTab] = useState<
-    "budget" | "purchase" | "target" | "product" | "inv_change"
-  >((tabParam as any) || "budget");
+  const [activeTab, setActiveTab] = useState<string>(tabParam || "budget");
+  const [dynamicTypes, setDynamicTypes] = useState<any[]>([]);
 
   const [selectedMonth, setSelectedMonth] = useState(
     monthParam || String(new Date().getMonth() + 1).padStart(2, "0"),
@@ -60,6 +59,7 @@ export default function ApprovalRequestPage() {
     target: 0,
     product: 0,
     inv_change: 0,
+    mpp: 0,
   });
 
   // Action Modal State
@@ -111,13 +111,28 @@ export default function ApprovalRequestPage() {
 
   const backendUrl = `${API_BASE_URL}/api`;
 
+  const fetchDynamicTypes = async () => {
+    try {
+      const res = await api.get("/approval-types");
+      const list = res.data?.data || res.data || [];
+      setDynamicTypes(Array.isArray(list) ? list : []);
+    } catch (e) {
+      console.error("Failed to load approval types:", e);
+    }
+  };
+
+  useEffect(() => {
+    fetchDynamicTypes();
+  }, []);
+
   const fetchCounts = async () => {
     try {
       const res = await api.get("/approvals/pending-counts");
-      const apiData = res.data;
+      const apiData = res.data || {};
+      const byType = apiData.by_type || {};
 
-      // Map both Express (titled) and potentially Laravel (snake_case) keys
-      const newCounts = {
+      // Map built-in + dynamic counts
+      const newCounts: { [key: string]: number } = {
         purchase:
           apiData["Purchase Request"] ||
           apiData["purchase"] ||
@@ -139,11 +154,26 @@ export default function ApprovalRequestPage() {
           apiData["product_request"] ||
           0,
         inv_change:
+          apiData["Master Inventory"] ||
           apiData["Perubahan Master Data Inventory"] ||
           apiData["inv_change"] ||
           apiData["inventory"] ||
           0,
+        mpp:
+          apiData["MPP"] ||
+          apiData["mpp"] ||
+          apiData["MPP (Jadwal Produksi)"] ||
+          0,
       };
+
+      Object.keys(apiData).forEach((k) => {
+        if (k !== "by_type" && typeof apiData[k] === "number") {
+          newCounts[k] = apiData[k];
+        }
+      });
+      Object.entries(byType).forEach(([tid, cnt]) => {
+        newCounts[`type_${tid}`] = Number(cnt || 0);
+      });
 
       setCounts(newCounts);
     } catch (error) {
@@ -251,7 +281,19 @@ export default function ApprovalRequestPage() {
       if (!entity) return false;
 
       const searchLower = searchQuery.toLowerCase();
-      const refMatch = String(entity.reference || entity.no_budgeting || entity.request_number || entity.product_code || "")
+      const refCol = item.type_metadata?.ref_column;
+      const refMatch = String(
+        (refCol ? entity[refCol] : "") ||
+          entity.pro_code ||
+          entity.reference ||
+          entity.reference_code ||
+          entity.no_budgeting ||
+          entity.request_number ||
+          entity.no_po_customer ||
+          entity.product_code ||
+          entity.id ||
+          "",
+      )
         .toLowerCase()
         .includes(searchLower);
       const nameMatch = String(entity.product_name || "")
@@ -278,7 +320,7 @@ export default function ApprovalRequestPage() {
       return sortBy === "newest" ? dateB - dateA : dateA - dateB;
     });
 
-  const tabs = [
+  const builtinTabs = [
     {
       id: "budget",
       label: "Master Budget",
@@ -309,7 +351,34 @@ export default function ApprovalRequestPage() {
       icon: Boxes,
       color: "text-teal-600 bg-teal-50",
     },
+    {
+      id: "mpp",
+      label: "MPP (Produksi)",
+      icon: Zap,
+      color: "text-indigo-600 bg-indigo-50",
+    },
   ];
+
+  const builtinCodes = new Set(["PR", "Budget", "Sales", "Product", "INV_CHANGE", "MPP"]);
+  const extraDynamicTabs = dynamicTypes
+    .filter(
+      (t) =>
+        t.approval_code &&
+        !builtinCodes.has(t.approval_code) &&
+        (Boolean(t.auto_trigger) ||
+          Boolean(t.target_table && Number(t.id) > 28) ||
+          (counts[t.approval_code] || counts[`type_${t.id}`] || 0) > 0 ||
+          activeTab === t.approval_code),
+    )
+    .map((t) => ({
+      id: t.approval_code,
+      label: t.approval_name || t.approval_code,
+      icon: CheckSquare,
+      color: "text-cyan-700 bg-cyan-50",
+      countKey: t.approval_code,
+    }));
+
+  const tabs = [...builtinTabs, ...extraDynamicTabs];
 
   return (
     <Protect permission="access_approval_requests">

@@ -20,7 +20,7 @@ interface ApprovalDetailModalProps {
   isOpen: boolean;
   onClose: () => void;
   data: any;
-  type: "budget" | "purchase" | "target" | "product" | "inv_change";
+  type: string;
 }
 
 export default function ApprovalDetailModal({
@@ -532,6 +532,154 @@ export default function ApprovalDetailModal({
               </tbody>
             </table>
           </div>
+        </div>
+      </div>
+    );
+  } else if (type === "mpp" || type.toLowerCase() === "mpp") {
+    const isChangeReq = Boolean(entity.pro_id && entity.request_number);
+    const isEmergency = Boolean(entity.is_emergency) || data.request_mode === "post_approval";
+    const proInfo = entity.pro_info || {};
+    const oldData = entity.old_data_parsed || {};
+    const changeData = entity.change_data_parsed || {};
+
+    title = isChangeReq
+      ? `Perubahan MPP: ${entity.pro_code || proInfo.pro_code || entity.request_number}`
+      : `Rencana MPP Baru: ${entity.pro_code || `#${entity.id}`}`;
+    icon = FileText;
+
+    const mppCompareFields = isChangeReq
+      ? [
+          { label: "Mesin Produksi", oldVal: oldData.machine_id, newVal: changeData.machine_id ?? oldData.machine_id },
+          { label: "ID Mold", oldVal: oldData.mold_id, newVal: changeData.mold_id ?? oldData.mold_id },
+          { label: "Operator Lead", oldVal: oldData.operator_lead, newVal: changeData.operator_lead ?? oldData.operator_lead },
+          { label: "Operator Pelaksana", oldVal: oldData.operator_name, newVal: changeData.operator_name ?? oldData.operator_name },
+          { label: "Shift Kerja", oldVal: oldData.shift ? `Shift ${oldData.shift}` : "-", newVal: changeData.shift ? `Shift ${changeData.shift}` : oldData.shift ? `Shift ${oldData.shift}` : "-" },
+          { label: "Target Qty (Pcs)", oldVal: oldData.target_qty, newVal: changeData.target_qty ?? oldData.target_qty },
+          { label: "Tanggal Mulai", oldVal: oldData.start_date, newVal: changeData.start_date ?? oldData.start_date },
+          { label: "Tanggal Selesai", oldVal: oldData.end_date, newVal: changeData.end_date ?? oldData.end_date },
+          { label: "Status", oldVal: oldData.status, newVal: changeData.status ?? oldData.status },
+          { label: "Catatan Kendala / Downtime", oldVal: oldData.downtime_reason || "-", newVal: changeData.downtime_reason || entity.reason || "-" },
+        ]
+      : [];
+
+    detailsContent = (
+      <div className="space-y-5">
+        {isEmergency && (
+          <div className="p-4 rounded-2xl bg-red-50 border border-red-200 flex items-start gap-3">
+            <AlertTriangle size={20} className="text-red-600 shrink-0 mt-0.5" />
+            <div className="space-y-1">
+              <p className="text-xs font-black uppercase tracking-wider text-red-800">
+                Mode Darurat Lapangan (Post-Approval Audit)
+              </p>
+              <p className="text-xs text-red-700 leading-relaxed">
+                Perubahan ini sudah langsung diterapkan di lantai produksi agar mesin tidak terhenti.
+                Kategori: <strong>{entity.downtime_category || "Darurat Lapangan"}</strong>.
+              </p>
+            </div>
+          </div>
+        )}
+
+        {(entity.reason || entity.downtime_reason) && (
+          <div className="p-4 rounded-2xl bg-indigo-50 border border-indigo-100 space-y-1">
+            <span className="text-[10px] font-black uppercase tracking-wider text-indigo-700">
+              Alasan / Catatan Kendala:
+            </span>
+            <p className="text-xs font-bold text-indigo-950">
+              &ldquo;{entity.reason || entity.downtime_reason}&rdquo;
+            </p>
+          </div>
+        )}
+
+        {isChangeReq ? (
+          <div className="border border-gray-100 rounded-2xl overflow-hidden shadow-sm">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-gray-50 text-gray-500 font-bold uppercase tracking-wider border-b border-gray-100">
+                <tr>
+                  <th className="px-4 py-3">Atribut</th>
+                  <th className="px-4 py-3 bg-red-50/40 text-red-700">Sebelum</th>
+                  <th className="px-4 py-3 bg-emerald-50/40 text-emerald-800">Sesudah</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-gray-50">
+                {mppCompareFields.map((f, idx) => {
+                  const changed = String(f.oldVal || "").trim() !== String(f.newVal || "").trim();
+                  return (
+                    <tr key={idx} className={changed ? "bg-amber-50/30" : ""}>
+                      <td className="px-4 py-2.5 font-bold text-gray-700">{f.label}</td>
+                      <td className="px-4 py-2.5 text-gray-500">{String(f.oldVal ?? "-")}</td>
+                      <td className={`px-4 py-2.5 font-bold ${changed ? "text-emerald-700" : "text-gray-800"}`}>
+                        {String(f.newVal ?? "-")}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 bg-gray-50 rounded-2xl p-5 border border-gray-100 text-xs">
+            <div>
+              <span className="text-gray-400 font-bold uppercase block text-[10px]">Produk</span>
+              <span className="font-bold text-gray-900">{entity.product_name || "-"} ({entity.product_code || "-"})</span>
+            </div>
+            <div>
+              <span className="text-gray-400 font-bold uppercase block text-[10px]">Mesin &amp; Mold</span>
+              <span className="font-bold text-gray-900">{entity.machine_id || "-"} · {entity.mold_name || entity.mold_code || "-"}</span>
+            </div>
+            <div>
+              <span className="text-gray-400 font-bold uppercase block text-[10px]">Operator Lead / Pelaksana</span>
+              <span className="font-bold text-gray-900">{entity.operator_lead || "-"} / {entity.operator_name || "-"}</span>
+            </div>
+            <div>
+              <span className="text-gray-400 font-bold uppercase block text-[10px]">Shift &amp; Target</span>
+              <span className="font-bold text-emerald-700">Shift {entity.shift || 1} · {Number(entity.target_qty || 0).toLocaleString("id-ID")} Pcs</span>
+            </div>
+            <div>
+              <span className="text-gray-400 font-bold uppercase block text-[10px]">Periode Jadwal</span>
+              <span className="font-bold text-gray-900">{formatDate(entity.start_date)} s/d {formatDate(entity.end_date)}</span>
+            </div>
+            <div>
+              <span className="text-gray-400 font-bold uppercase block text-[10px]">Status</span>
+              <span className="font-bold text-amber-700">{entity.status || "-"}</span>
+            </div>
+          </div>
+        )}
+      </div>
+    );
+  } else {
+    // Generic Dynamic Approval Details Viewer
+    const meta = data.type_metadata || {};
+    const refCol = meta.ref_column || "id";
+    const refVal = entity[refCol] || entity.reference || entity.request_number || entity.code || entity.id;
+    title = `${meta.approval_name || data.approval_name || type}: ${refVal}`;
+    icon = FileText;
+
+    const ignoredKeys = new Set(["department", "logs", "old_data", "change_data", "old_data_parsed", "change_data_parsed", "pro_info"]);
+    const summaryCols = meta.summary_columns
+      ? meta.summary_columns.split(",").map((s: string) => s.trim()).filter(Boolean)
+      : Object.keys(entity).filter((k) => !ignoredKeys.has(k) && (typeof entity[k] !== "object" || entity[k] === null));
+
+    detailsContent = (
+      <div className="space-y-4">
+        <div className="border border-gray-100 rounded-2xl overflow-hidden">
+          <table className="w-full text-xs text-left">
+            <thead className="bg-gray-50 text-gray-500 font-bold uppercase border-b border-gray-100">
+              <tr>
+                <th className="px-4 py-3 w-1/3">Field</th>
+                <th className="px-4 py-3">Nilai Data</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-gray-50">
+              {summaryCols.map((key: string) => (
+                <tr key={key} className="hover:bg-gray-50/50">
+                  <td className="px-4 py-2.5 font-bold text-gray-600 uppercase tracking-tight">{key.replace(/_/g, " ")}</td>
+                  <td className="px-4 py-2.5 text-gray-900 font-medium break-all">
+                    {entity[key] === null || entity[key] === undefined || entity[key] === "" ? "-" : String(entity[key])}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         </div>
       </div>
     );

@@ -16,7 +16,7 @@ interface ApprovalListProps {
   loading: boolean;
   onAction: (item: any, type: "approve" | "reject") => void;
   onView: (item: any) => void;
-  type: "budget" | "purchase" | "target" | "product" | "inv_change";
+  type: string;
   quickApprovingId?: number | null;
 }
 
@@ -95,6 +95,8 @@ export default function ApprovalList({
         // We'll store subtitle as an element or string
         let subtitle: React.ReactNode = "-";
         let amount = "0";
+        let showAmountBadge = true;
+        let showCurrencyPrefix = true;
 
         let amountLabel = "Total Amount";
 
@@ -258,6 +260,7 @@ export default function ApprovalList({
           title = entity.product_name || `Perubahan Master Data #${entity.id}`;
           amountLabel = "Kode Part / Produk";
           amount = entity.product_code || entity.part_number || "-";
+          showCurrencyPrefix = false;
 
           subtitle = (
             <div className="flex flex-col gap-1.5">
@@ -273,6 +276,93 @@ export default function ApprovalList({
                 <div className="text-xs text-gray-600 bg-gray-50/80 px-3 py-1.5 rounded-xl border border-gray-100 max-w-lg italic font-medium">
                   &ldquo;{entity.reason}&rdquo;
                 </div>
+              )}
+            </div>
+          );
+        } else if (type === "mpp" || type.toLowerCase() === "mpp") {
+          const isChangeReq = Boolean(entity.pro_id && entity.request_number);
+          const isEmergency = Boolean(entity.is_emergency) || item.request_mode === "post_approval";
+          const proInfo = entity.pro_info || {};
+          const changeParsed = entity.change_data_parsed || {};
+
+          title = isChangeReq
+            ? `${entity.pro_code || proInfo.pro_code || "MPP"} — ${proInfo.product_name || entity.request_number}`
+            : `${entity.pro_code || `MPP #${entity.id}`} — ${entity.product_name || "Rencana Produksi"}`;
+          amountLabel = "Target Produksi";
+          const qtyVal = Number(changeParsed.target_qty || entity.target_qty || proInfo.target_qty || 0);
+          amount = `${qtyVal.toLocaleString("id-ID")} Pcs`;
+          showCurrencyPrefix = false;
+
+          subtitle = (
+            <div className="flex flex-col gap-1.5">
+              <div className="flex items-center gap-2 flex-wrap">
+                {isEmergency ? (
+                  <span className="text-[10px] font-black text-red-700 bg-red-50 px-2.5 py-1 rounded-lg border border-red-200 uppercase tracking-wider">
+                    DARURAT / POST-APPROVAL {entity.downtime_category ? `(${entity.downtime_category})` : ""}
+                  </span>
+                ) : isChangeReq ? (
+                  <span className="text-[10px] font-black text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200 uppercase tracking-wider">
+                    Perubahan MPP ({entity.request_number})
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-black text-indigo-700 bg-indigo-50 px-2.5 py-1 rounded-lg border border-indigo-200 uppercase tracking-wider">
+                    Jadwal MPP Baru
+                  </span>
+                )}
+                <span className="text-xs text-gray-600 font-semibold">
+                  Mesin: <strong>{changeParsed.machine_id || entity.machine_id || proInfo.machine_id || "-"}</strong> · Shift {changeParsed.shift || entity.shift || proInfo.shift || 1}
+                </span>
+              </div>
+              {(entity.reason || entity.downtime_reason) && (
+                <div className={`text-xs px-3 py-1.5 rounded-xl border max-w-lg italic font-medium ${isEmergency ? "bg-red-50/70 border-red-100 text-red-800" : "bg-gray-50/80 border-gray-100 text-gray-600"}`}>
+                  Alasan: &ldquo;{entity.reason || entity.downtime_reason}&rdquo;
+                </div>
+              )}
+            </div>
+          );
+        } else {
+          // Generic Dynamic Approval Type rendering
+          const meta = item.type_metadata || {};
+          const refCol = meta.ref_column || "id";
+          const amountCol = meta.amount_column;
+          const refVal =
+            entity[refCol] ||
+            entity.reference ||
+            entity.reference_code ||
+            entity.request_number ||
+            entity.no_budgeting ||
+            entity.pro_code ||
+            entity.code ||
+            entity.name ||
+            `#${entity.id}`;
+
+          title = `${meta.approval_name || item.approval_name || type}: ${refVal}`;
+          if (amountCol && entity[amountCol] !== undefined && entity[amountCol] !== null) {
+            const num = parseFloat(entity[amountCol]);
+            const isCurrencyCol = /amount|total|price|budget|grandtotal/i.test(amountCol);
+            amountLabel = amountCol.replace(/_/g, " ");
+            amount = isNaN(num) ? String(entity[amountCol]) : num.toLocaleString("id-ID");
+            showCurrencyPrefix = isCurrencyCol;
+          } else {
+            showAmountBadge = false;
+          }
+
+          subtitle = (
+            <div className="flex flex-wrap items-center gap-2">
+              {meta.target_table && (
+                <span className="text-[10px] font-mono font-bold text-slate-600 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                  {meta.target_table} #{entity.id}
+                </span>
+              )}
+              {entity.status && (
+                <span className="text-[10px] font-bold text-amber-700 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                  Status: {entity.status}
+                </span>
+              )}
+              {(entity.note || entity.description || entity.reason) && (
+                <span className="text-xs text-gray-500 truncate max-w-md">
+                  {entity.note || entity.description || entity.reason}
+                </span>
               )}
             </div>
           );
@@ -328,12 +418,14 @@ export default function ApprovalList({
             </div>
 
             <div className="flex items-center gap-6 justify-end pl-14 md:pl-0">
-              {type !== "product" && (
+              {type !== "product" && showAmountBadge && (
                 <div className="text-right">
                   <p className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-0.5">
                     {amountLabel}
                   </p>
-                  <p className="text-lg font-black text-gray-900">Rp {amount}</p>
+                  <p className="text-lg font-black text-gray-900">
+                    {showCurrencyPrefix ? `Rp ${amount}` : amount}
+                  </p>
                 </div>
               )}
 

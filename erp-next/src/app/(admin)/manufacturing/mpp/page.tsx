@@ -52,6 +52,9 @@ interface Plan {
   shiftHours?: number;
   uphUsed?: number;
   status: string;
+  downtimeReason?: string;
+  pendingChangeCount?: number;
+  pendingEmergencyCount?: number;
   note?: string;
   moldId?: number;
   moldCode?: string;
@@ -179,6 +182,9 @@ export default function PlanningProduksiPage() {
   const [downtimeReason, setDowntimeReason] = useState("");
   const [editShiftHours, setEditShiftHours] = useState("7");
   const [editDowntimeReason, setEditDowntimeReason] = useState("");
+  const [editIsEmergency, setEditIsEmergency] = useState(false);
+  const [editDowntimeCategory, setEditDowntimeCategory] = useState("Mesin Rusak");
+  const [editOldMachineMaintenance, setEditOldMachineMaintenance] = useState(false);
 
   // Items from selected PO or Forecast
   const [poItems, setPoItems] = useState<any[]>([]);
@@ -281,6 +287,9 @@ export default function PlanningProduksiPage() {
           shiftHours: Number(p.shift_hours || 7),
           uphUsed: p.uph_used,
           status: p.status,
+          downtimeReason: p.downtime_reason || "",
+          pendingChangeCount: Number(p.pending_change_count || 0),
+          pendingEmergencyCount: Number(p.pending_emergency_count || 0),
           moldId: p.mold_id,
           moldCode: p.mold_code,
           moldName: p.mold_name,
@@ -567,7 +576,7 @@ export default function PlanningProduksiPage() {
     try {
       const res = await api.express.post("/manufacturing/planning-produksi", payload);
       if (res && res.data && res.data.success) {
-        alert(`MPP (PrO) ${res.data.pro_code} berhasil dibuat!`);
+        alert(res.data.message || `MPP (PrO) ${res.data.pro_code} berhasil dibuat!`);
         setIsModalOpen(false);
         // Reset Form
         setSelectedOsId("");
@@ -601,12 +610,21 @@ export default function PlanningProduksiPage() {
     e.preventDefault();
     if (!editingPlan) return;
 
+    if ((editIsEmergency || editStatus === "Pause") && !editDowntimeReason.trim()) {
+      alert("Harap isi Alasan Kendala / Kejadian Darurat (misal: Kecelakaan Kerja, Mesin Rusak, Mold Repair).");
+      return;
+    }
+
     const payload = {
       operator_lead: editOperatorLead.trim(),
       operator_name: editOperatorName.trim(),
       shift: editShift === "Shift 1" ? 1 : editShift === "Shift 2" ? 2 : 3,
       shift_hours: 7,
-      downtime_reason: editDowntimeReason || null,
+      downtime_reason: editDowntimeReason.trim() || null,
+      emergency_reason: editDowntimeReason.trim() || null,
+      downtime_category: (editIsEmergency || editStatus === "Pause") ? editDowntimeCategory : null,
+      is_emergency: editIsEmergency,
+      set_old_machine_maintenance: editOldMachineMaintenance && editMachineId !== editingPlan.machineCode,
       target_qty: Number(editTargetQty),
       machine_id: editMachineId,
       mold_id: Number(editMoldId),
@@ -616,7 +634,7 @@ export default function PlanningProduksiPage() {
     try {
       const res = await api.express.put(`/manufacturing/planning-produksi/${editingPlan.id}`, payload);
       if (res && res.data && res.data.success) {
-        alert("MPP berhasil diperbarui!");
+        alert(res.data.message || "MPP berhasil diperbarui!");
         setIsEditModalOpen(false);
         setEditingPlan(null);
         fetchAllData();
@@ -624,6 +642,25 @@ export default function PlanningProduksiPage() {
     } catch (err: any) {
       console.error("Update Error:", err);
       alert(err.response?.data?.message || err.message || "Gagal memperbarui MPP");
+    }
+  };
+
+  // ─── Quick Safety / Breakdown Pause (Selalu Boleh Tanpa Approval) ───────────
+  const handleQuickPause = async (plan: Plan) => {
+    const reason = prompt(`Hentikan sementara (Pause) ${plan.proCode}?\nMasukkan alasan kendala (contoh: Kecelakaan Kerja / Mesin Rusak / Mold Repair):`);
+    if (!reason || !reason.trim()) return;
+    try {
+      const res = await api.express.post(`/manufacturing/planning-produksi/${plan.id}/pause`, {
+        downtime_reason: reason.trim(),
+        downtime_category: "Darurat Lapangan"
+      });
+      if (res && res.data && res.data.success) {
+        alert(res.data.message || "Produksi berhasil di-Pause.");
+        setSelectedPlan(null);
+        fetchAllData();
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.message || err.message || "Gagal melakukan Pause.");
     }
   };
 
@@ -655,6 +692,10 @@ export default function PlanningProduksiPage() {
     setEditMachineId(plan.machineCode);
     setEditMoldId(plan.moldId ? String(plan.moldId) : "");
     setEditStatus(plan.status);
+    setEditDowntimeReason(plan.downtimeReason || "");
+    setEditIsEmergency(false);
+    setEditDowntimeCategory("Mesin Rusak");
+    setEditOldMachineMaintenance(false);
     setIsEditModalOpen(true);
   };
 
@@ -961,12 +1002,18 @@ export default function PlanningProduksiPage() {
                                     ? "bg-emerald-500 text-white" 
                                     : plan.status === "Berjalan" || plan.status === "Dalam Produksi"
                                       ? "bg-blue-500 text-white animate-pulse" 
-                                      : "bg-amber-400 text-gray-950"
+                                      : plan.status === "Waiting for Approval"
+                                        ? "bg-violet-100 text-violet-900 border border-dashed border-violet-400"
+                                        : plan.status === "Rejected"
+                                          ? "bg-rose-100 text-rose-800 border border-rose-300"
+                                          : plan.status === "Pause"
+                                            ? "bg-orange-500 text-white"
+                                            : "bg-amber-400 text-gray-950"
                                 }`}
                                 onClick={() => router.push(`/manufacturing/mpp/${plan.id}`)}
                               >
                                 <span className="text-[8px] font-black uppercase tracking-wider block truncate">
-                                  {plan.proCode}
+                                  {plan.status === "Waiting for Approval" ? "⏳ " : plan.status === "Pause" ? "⏸ " : ""}{plan.proCode}
                                 </span>
                                 <span className="text-[9px] font-bold block truncate leading-tight">
                                   {plan.productCode}
@@ -1838,6 +1885,8 @@ export default function PlanningProduksiPage() {
                     onChange={(e) => setEditStatus(e.target.value)}
                     className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none"
                   >
+                    <option value="Waiting for Approval">Waiting for Approval</option>
+                    <option value="Rencana">Rencana</option>
                     <option value="Menunggu WO">Menunggu WO</option>
                     <option value="Menunggu Realisasi Bahan Baku">Menunggu Realisasi</option>
                     <option value="Menunggu Molding">Menunggu Molding</option>
@@ -1845,6 +1894,7 @@ export default function PlanningProduksiPage() {
                     <option value="Menunggu Perbaikan">Menunggu Perbaikan</option>
                     <option value="Menunggu Penarikan FG">Menunggu Penarikan FG</option>
                     <option value="Dalam Produksi">Dalam Produksi</option>
+                    <option value="Pause">Pause (Dihentikan Sementara)</option>
                     <option value="Selesai">Selesai</option>
                   </select>
                 </div>
@@ -1876,6 +1926,70 @@ export default function PlanningProduksiPage() {
                     ))}
                   </select>
                 </div>
+              </div>
+
+              {/* Hybrid Emergency Override & Downtime Reason */}
+              <div className={`rounded-2xl p-4 border space-y-3 transition-all ${editIsEmergency ? "bg-red-50/70 border-red-200" : "bg-amber-50/40 border-amber-200/70"}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={editIsEmergency}
+                      onChange={(e) => setEditIsEmergency(e.target.checked)}
+                      className="w-4 h-4 rounded text-red-600 focus:ring-red-500 border-gray-300"
+                    />
+                    <span className={`text-xs font-black uppercase tracking-wider ${editIsEmergency ? "text-red-700" : "text-gray-700"}`}>
+                      Mode Darurat (Emergency Override — Jalan Langsung &amp; Post-Approval)
+                    </span>
+                  </label>
+                </div>
+                <p className="text-[11px] text-gray-500 leading-relaxed">
+                  {editIsEmergency
+                    ? "Aktif: Perubahan langsung diterapkan agar produksi tetap berjalan, dan tiket Pengesahan Darurat dikirim ke atasan."
+                    : "Normal: Jika Approval Rule MPP aktif, perubahan akan masuk antrean persetujuan terlebih dahulu. Aktifkan Mode Darurat jika atasan tidak standby."}
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-gray-500 uppercase tracking-wider">Kategori Kendala</label>
+                    <select
+                      value={editDowntimeCategory}
+                      onChange={(e) => setEditDowntimeCategory(e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none"
+                    >
+                      <option value="Mesin Rusak">Mesin Rusak / Breakdown</option>
+                      <option value="Mold dalam Perbaikan">Mold dalam Perbaikan</option>
+                      <option value="Kecelakaan Kerja">Kecelakaan Kerja / K3</option>
+                      <option value="Operator Berhalangan">Operator Sakit / Berhalangan</option>
+                      <option value="Tunggu Material / Lainnya">Tunggu Material / Lainnya</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-gray-500 uppercase tracking-wider">
+                      Alasan / Catatan Kendala {(editIsEmergency || editStatus === "Pause") && <span className="text-red-500">*</span>}
+                    </label>
+                    <input
+                      type="text"
+                      value={editDowntimeReason}
+                      onChange={(e) => setEditDowntimeReason(e.target.value)}
+                      required={editIsEmergency || editStatus === "Pause"}
+                      placeholder="Contoh: Nozzle mesin bocor, pindah ke MC-12"
+                      className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold outline-none"
+                    />
+                  </div>
+                </div>
+
+                {editingPlan && editMachineId !== editingPlan.machineCode && (
+                  <label className="flex items-center gap-2 text-xs font-bold text-red-700 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={editOldMachineMaintenance}
+                      onChange={(e) => setEditOldMachineMaintenance(e.target.checked)}
+                      className="w-4 h-4 rounded text-red-600"
+                    />
+                    <span>Tandai mesin lama ({editingPlan.machineCode}) sebagai Maintenance</span>
+                  </label>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-6 border-t border-gray-100">
@@ -1966,15 +2080,21 @@ export default function PlanningProduksiPage() {
                   onClick={() => openEditModal(selectedPlan)}
                   className="flex-1 py-3 bg-blue-50 hover:bg-blue-100 text-blue-600 rounded-xl text-center uppercase tracking-wider text-[10px] font-black"
                 >
-                  Edit Plan
+                  Edit / Darurat
                 </button>
                 <button 
-                  onClick={() => handlePrintPlan(selectedPlan)}
-                  className="flex-1 py-3 bg-amber-50 hover:bg-amber-100 text-amber-600 rounded-xl text-center uppercase tracking-wider text-[10px] font-black"
+                  onClick={() => handleQuickPause(selectedPlan)}
+                  className="flex-1 py-3 bg-orange-50 hover:bg-orange-100 text-orange-700 rounded-xl text-center uppercase tracking-wider text-[10px] font-black"
                 >
-                  Cetak SPK
+                  ⏸ Pause Kendala
                 </button>
               </div>
+              <button 
+                onClick={() => handlePrintPlan(selectedPlan)}
+                className="w-full py-2.5 bg-amber-50 hover:bg-amber-100 text-amber-600 rounded-xl text-center uppercase tracking-wider text-[10px] font-black"
+              >
+                Cetak SPK
+              </button>
 
               {/* ERP Integration Buttons */}
               <button
@@ -1986,9 +2106,15 @@ export default function PlanningProduksiPage() {
 
               <button
                 onClick={() => router.push('/manufacturing/work-order')}
-                className="w-full py-3 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-xl text-center uppercase tracking-wider text-[10px] font-black transition-all flex items-center justify-center gap-1.5"
+                disabled={selectedPlan.status === "Waiting for Approval" || selectedPlan.status === "Rejected"}
+                className="w-full py-3 bg-teal-50 hover:bg-teal-100 text-teal-700 rounded-xl text-center uppercase tracking-wider text-[10px] font-black transition-all flex items-center justify-center gap-1.5 disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                <ClipboardList size={14} /> Release ke Work Order (SPK)
+                <ClipboardList size={14} />{" "}
+                {selectedPlan.status === "Waiting for Approval"
+                  ? "Menunggu Approval Sebelum WO"
+                  : selectedPlan.status === "Rejected"
+                  ? "MPP Ditolak (Tidak Dapat WO)"
+                  : "Release ke Work Order (SPK)"}
               </button>
 
               <button 

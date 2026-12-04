@@ -1,10 +1,62 @@
 const db = require('../config/db');
+const requestContext = require('./requestContext');
+
+// Schema cache for safe identifier validation (prevents SQL injection in dynamic table/column lookups)
+let schemaCache = null;
+let schemaCacheTimestamp = 0;
+const SCHEMA_CACHE_TTL_MS = 60 * 1000;
 
 class ApprovalService {
+    async getSchemaMap(connection) {
+        const now = Date.now();
+        if (schemaCache && (now - schemaCacheTimestamp) < SCHEMA_CACHE_TTL_MS) {
+            return schemaCache;
+        }
+        const [rows] = await connection.execute(
+            `SELECT TABLE_NAME, COLUMN_NAME, DATA_TYPE
+             FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE()
+             ORDER BY TABLE_NAME, ORDINAL_POSITION`
+        );
+        const map = {};
+        for (const r of rows) {
+            if (!map[r.TABLE_NAME]) {
+                map[r.TABLE_NAME] = [];
+            }
+            map[r.TABLE_NAME].push({ name: r.COLUMN_NAME, type: r.DATA_TYPE });
+        }
+        schemaCache = map;
+        schemaCacheTimestamp = now;
+        return map;
+    }
+
+    async isValidTableColumn(connection, tableName, columnName) {
+        if (!tableName || !columnName) return false;
+        const map = await this.getSchemaMap(connection);
+        const cols = map[tableName];
+        if (!cols) return false;
+        return cols.some(c => c.name === columnName);
+    }
+
+    async resolveTypeConfig(connection, { approvalTypesId, modelClass } = {}) {
+        if (approvalTypesId) {
+            const [rows] = await connection.execute('SELECT * FROM approval_types WHERE id = ? LIMIT 1', [approvalTypesId]);
+            if (rows.length > 0) return rows[0];
+        }
+        if (modelClass) {
+            const [rows] = await connection.execute(
+                'SELECT * FROM approval_types WHERE model_class = ? OR approval_name = ? OR approval_code = ? OR target_table = ? LIMIT 1',
+                [modelClass, modelClass, modelClass, modelClass]
+            );
+            if (rows.length > 0) return rows[0];
+        }
+        return null;
+    }
+
     /**
-     * Replicates Laravel's ApprovalEngine::createRequest
+     * Replicates Laravel's ApprovalEngine::createRequest + supports Dynamic Metadata & Post-Approval
      */
-    async createRequest(modelClass, modelId, approvalTypesId, amount, requestedBy, providedConnection = null) {
+    async createRequest(modelClass, modelId, approvalTypesId, amount, requestedBy, providedConnection = null, options = {}) {
         let connection = providedConnection;
         let isInternalConn = false;
 
@@ -14,7 +66,16 @@ class ApprovalService {
             isInternalConn = true;
         }
 
+        const requestMode = options.requestMode || 'pre_approval';
+        const notesMetadata = options.notesMetadata ? (typeof options.notesMetadata === 'string' ? options.notesMetadata : JSON.stringify(options.notesMetadata)) : null;
+
         try {
+            const typeConfig = options.tableConfig || await this.resolveTypeConfig(connection, { approvalTypesId, modelClass });
+            if (typeConfig && typeConfig.target_table) {
+                requestContext.markManualApproval(typeConfig.target_table, modelId);
+            }
+            requestContext.markManualApproval(modelClass, modelId);
+
             // 1. Find Active Rule
             const [rules] = await connection.execute(
                 'SELECT * FROM approval_rules WHERE approval_types_id = ? AND is_active = 1 LIMIT 1',
@@ -28,10 +89,11 @@ class ApprovalService {
 
             const activeRule = rules[0];
 
-            // 2. Find Candidate Levels (amount_limit >= amount)
+            // 2. Find Candidate Levels (amount_limit >= amount OR 0 for unlimited)
+            const numericAmount = Number(amount || 0);
             const [levels] = await connection.execute(
-                'SELECT * FROM approval_rule_levels WHERE approval_rules_id = ? AND amount_limit >= ? ORDER BY level ASC',
-                [activeRule.id, amount]
+                'SELECT * FROM approval_rule_levels WHERE approval_rules_id = ? AND (amount_limit >= ? OR amount_limit = 0 OR amount_limit IS NULL) ORDER BY CAST(level AS UNSIGNED) ASC, level ASC',
+                [activeRule.id, numericAmount]
             );
 
             if (levels.length === 0) {
@@ -101,10 +163,12 @@ class ApprovalService {
                     created_by = ?, 
                     amount = ?, 
                     status = ?, 
+                    request_mode = ?,
+                    notes_metadata = ?,
                     current_level = ?, 
                     created_at = NOW(), 
                     updated_at = NOW()`,
-                [approvalTypesId, activeRule.id, modelClass, modelId, requestedBy, amount, 'pending', startingLevel.level]
+                [approvalTypesId, activeRule.id, modelClass, modelId, requestedBy, amount || 0, 'pending', requestMode, notesMetadata, startingLevel.level]
             );
             const requestId = reqResult.insertId;
 
@@ -122,8 +186,15 @@ class ApprovalService {
                 );
             }
 
+            if (options.syncPendingStatus && requestMode !== 'post_approval') {
+                await this.syncStatusToSource(connection, modelClass, modelId, 'pending', {
+                    approval_types_id: approvalTypesId,
+                    request_mode: requestMode
+                });
+            }
+
             if (isInternalConn) await connection.commit();
-            return { id: requestId, status: 'pending', current_level: startingLevel.level };
+            return { id: requestId, status: 'pending', current_level: startingLevel.level, request_mode: requestMode };
 
         } catch (error) {
             if (isInternalConn) await connection.rollback();
@@ -187,19 +258,28 @@ class ApprovalService {
             );
 
             if (action === 'rejected') {
+                await connection.execute(
+                    `UPDATE approval_request_logs
+                     SET action = "comment", comment = COALESCE(comment, "Ditutup karena ditolak pada level yang sama"), updated_at = NOW()
+                     WHERE approval_request_id = ? AND level = ? AND action = "assigned"`,
+                    [requestId, approvalRequest.current_level]
+                );
                 await connection.execute('UPDATE approval_requests SET status = "rejected", updated_at = NOW() WHERE id = ?', [requestId]);
-                await this.syncStatusToSource(connection, approvalRequest.requestable_type, approvalRequest.requestable_id, 'rejected');
-                await connection.commit();
+                await this.syncStatusToSource(connection, approvalRequest.requestable_type, approvalRequest.requestable_id, 'rejected', approvalRequest);
+                if (isInternalConn) await connection.commit();
                 return { status: 'rejected' };
             }
 
-            // 3. Check if more approvers at this level
-            const [pendingLogs] = await connection.execute(
-                'SELECT COUNT(*) as count FROM approval_request_logs WHERE approval_request_id = ? AND level = ? AND action = "assigned"',
+            // 3. Same-level backup approvers use Any-of-Level (OR): close remaining 'assigned' logs at this level so approval never hangs if a peer approver is unavailable
+            await connection.execute(
+                `UPDATE approval_request_logs
+                 SET action = "comment", comment = COALESCE(comment, "Disetujui oleh approver lain pada level yang sama"), updated_at = NOW()
+                 WHERE approval_request_id = ? AND level = ? AND action = "assigned"`,
                 [requestId, approvalRequest.current_level]
             );
 
-            if (pendingLogs[0].count === 0) {
+            // 4. Advance to next level if any
+            if (true) {
                 // Find next level
                 const [higherLevels] = await connection.execute(
                     'SELECT * FROM approval_rule_levels WHERE approval_rules_id = ? AND level > ? ORDER BY level ASC',
@@ -239,7 +319,7 @@ class ApprovalService {
 
                 if (!foundNextLevel) {
                     await connection.execute('UPDATE approval_requests SET status = "approved", updated_at = NOW() WHERE id = ?', [requestId]);
-                    await this.syncStatusToSource(connection, approvalRequest.requestable_type, approvalRequest.requestable_id, 'approved');
+                    await this.syncStatusToSource(connection, approvalRequest.requestable_type, approvalRequest.requestable_id, 'approved', approvalRequest);
                 }
             }
 
@@ -254,8 +334,37 @@ class ApprovalService {
         }
     }
 
-    async syncStatusToSource(connection, modelClass, modelId, status) {
-        const tableMap = {
+    async syncStatusToSource(connection, modelClass, modelId, status, approvalRequest = null) {
+        // 1. Handle MPP Change / Emergency Post-Approval Requests
+        if (
+            modelClass === 'Modules\\Manufacturing\\Entities\\MPPChangeRequest' ||
+            modelClass === 'MPPChangeRequest' ||
+            modelClass === 'mpp_change_requests'
+        ) {
+            const isPostApproval = approvalRequest && approvalRequest.request_mode === 'post_approval';
+            if (isPostApproval) {
+                // Emergency changes were already applied live to planning_produksi!
+                // Approval here serves as acknowledgement / audit sign-off on mpp_change_requests.
+                const auditStatus = status === 'approved' ? 'Approved' : status === 'rejected' ? 'Rejected' : 'Emergency_Applied';
+                await connection.execute('UPDATE mpp_change_requests SET status = ?, updated_at = NOW() WHERE id = ?', [auditStatus, modelId]);
+                return;
+            }
+            if (status === 'approved') {
+                await this.applyMppChange(connection, modelId);
+                await connection.execute('UPDATE mpp_change_requests SET status = "Approved", updated_at = NOW() WHERE id = ?', [modelId]);
+            } else if (status === 'rejected') {
+                await connection.execute('UPDATE mpp_change_requests SET status = "Rejected", updated_at = NOW() WHERE id = ?', [modelId]);
+            }
+            return;
+        }
+
+        // 2. Dynamic lookup from approval_types metadata
+        const typeCfg = await this.resolveTypeConfig(connection, {
+            approvalTypesId: approvalRequest ? approvalRequest.approval_types_id : null,
+            modelClass
+        });
+
+        const legacyTableMap = {
             'Modules\\Budget\\Entities\\MasterBudget': 'master_budget',
             'Master Budget': 'master_budget',
             'Modules\\Purchase\\Entities\\Purchase': 'purchases',
@@ -266,6 +375,7 @@ class ApprovalService {
             'Modules\\Product\\Entities\\ProductRequest': 'product_requests',
             'Product Request': 'product_requests',
             'Modules\\Product\\Entities\\ProductChangeRequest': 'product_change_requests',
+            'Master Inventory': 'product_change_requests',
             'Perubahan Master Data Inventory': 'product_change_requests',
             'Product Change Request': 'product_change_requests',
             'Modules\\PurchaseOrder\\Entities\\PurchaseOrder': 'purchase_orders',
@@ -275,19 +385,30 @@ class ApprovalService {
             'Customer PO': 'customer_po',
             'Modules\\Sales\\Entities\\CustomerPO': 'customer_po',
             'Modules\\MRP\\Entities\\MRP': 'mrps',
-            'MRP': 'mrps'
+            'Modules\\\\MRP\\\\Entities\\\\MRP': 'mrps',
+            'MRP': 'mrps',
+            'Modules\\Manufacturing\\Entities\\MPP': 'planning_produksi',
+            'MPP': 'planning_produksi',
+            'MPP (Jadwal Produksi)': 'planning_produksi'
         };
 
-        const tableName = tableMap[modelClass];
+        const tableName = (typeCfg && typeCfg.target_table) ? typeCfg.target_table : legacyTableMap[modelClass];
         if (!tableName) return;
 
+        const statusCol = (typeCfg && typeCfg.status_column) ? typeCfg.status_column : 'status';
+
         let dbStatus = 'None';
-        if (status === 'approved') dbStatus = 'Approved';
-        else if (status === 'rejected') dbStatus = 'Rejected';
-        else if (status === 'pending') dbStatus = 'Waiting for Approval';
+        if (status === 'approved') dbStatus = (typeCfg && typeCfg.approved_status) ? typeCfg.approved_status : 'Approved';
+        else if (status === 'rejected') dbStatus = (typeCfg && typeCfg.rejected_status) ? typeCfg.rejected_status : 'Rejected';
+        else if (status === 'pending') dbStatus = (typeCfg && typeCfg.pending_status) ? typeCfg.pending_status : 'Waiting for Approval';
         else if (status === 'none') dbStatus = 'None';
 
-        await connection.execute(`UPDATE ${tableName} SET status = ? WHERE id = ?`, [dbStatus, modelId]);
+        // Validate identifiers against live DB schema before updating
+        const validStatusCol = await this.isValidTableColumn(connection, tableName, statusCol);
+        const validIdCol = await this.isValidTableColumn(connection, tableName, 'id');
+        if (validStatusCol && validIdCol) {
+            await connection.execute(`UPDATE \`${tableName}\` SET \`${statusCol}\` = ? WHERE id = ?`, [dbStatus, modelId]);
+        }
 
         // Specific Logic for Purchase Request
         if (tableName === 'purchases') {
@@ -305,11 +426,134 @@ class ApprovalService {
             }
         }
 
-        // Specific Logic for Product Change Requests (Perubahan Master Data Inventory)
+        // Specific Logic for Product Change Requests (Master Inventory)
         if (tableName === 'product_change_requests') {
             if (status === 'approved') {
                 await this.applyProductChange(connection, modelId);
             }
+        }
+    }
+
+    async applyMppChange(connection, changeRequestId) {
+        const [rows] = await connection.execute('SELECT * FROM mpp_change_requests WHERE id = ?', [changeRequestId]);
+        if (rows.length === 0) return;
+        const changeReq = rows[0];
+        const proId = changeReq.pro_id;
+        if (!proId) return;
+
+        let changeData = {};
+        try {
+            changeData = typeof changeReq.change_data === 'string' ? JSON.parse(changeReq.change_data) : (changeReq.change_data || {});
+        } catch (e) {
+            console.error('Error parsing change_data in applyMppChange:', e);
+            return;
+        }
+
+        const updates = [];
+        const params = [];
+        const allowedFields = [
+            'operator_name', 'operator_lead', 'machine_id', 'shift',
+            'shift_hours', 'uph_used', 'downtime_reason', 'target_qty',
+            'order_sheet_id', 'product_id', 'mold_id', 'start_date', 'end_date', 'status'
+        ];
+        for (const field of allowedFields) {
+            if (changeData[field] !== undefined) {
+                updates.push(`\`${field}\` = ?`);
+                params.push(changeData[field]);
+            }
+        }
+
+        if (updates.length > 0) {
+            params.push(proId);
+            await connection.execute(
+                `UPDATE planning_produksi SET ${updates.join(', ')}, updated_at = NOW() WHERE id = ?`,
+                params
+            );
+        }
+    }
+
+    async processAutoTriggerAfterCommit({ mutations = [], userId = 1, manualKeys = new Set() } = {}) {
+        if (!mutations || mutations.length === 0) return;
+
+        // Deduplicate by table+id preserving the earliest op ('insert' wins over 'update')
+        const deduped = new Map();
+        for (const m of mutations) {
+            if (!m || !m.table || !m.id) continue;
+            const key = `${m.table}:${m.id}`;
+            if (!deduped.has(key)) {
+                deduped.set(key, m);
+            }
+        }
+        if (deduped.size === 0) return;
+
+        const connection = await db.getConnection();
+        try {
+            const [autoTypes] = await connection.execute(`
+                SELECT t.*
+                FROM approval_types t
+                JOIN approval_rules ar ON ar.approval_types_id = t.id
+                WHERE t.auto_trigger = 1
+                AND ar.is_active = 1
+                AND t.target_table IS NOT NULL
+                AND t.target_table != ''
+            `);
+            if (autoTypes.length === 0) return;
+
+            for (const [key, mutation] of deduped.entries()) {
+                if (manualKeys && manualKeys.has(key)) continue;
+
+                const matchingTypes = autoTypes.filter(t => {
+                    if (t.target_table !== mutation.table) return false;
+                    const trig = (t.trigger_on || 'create').toLowerCase();
+                    if (mutation.op === 'insert') return trig === 'create' || trig === 'create_or_update';
+                    if (mutation.op === 'update') return trig === 'create_or_update' || trig === 'update';
+                    return false;
+                });
+
+                for (const cfg of matchingTypes) {
+                    // Check if a pending approval request already exists for this record + type
+                    const [existing] = await connection.execute(
+                        `SELECT id FROM approval_requests
+                         WHERE approval_types_id = ? AND requestable_id = ? AND status = 'pending'
+                         LIMIT 1`,
+                        [cfg.id, mutation.id]
+                    );
+                    if (existing.length > 0) continue;
+
+                    const validId = await this.isValidTableColumn(connection, cfg.target_table, 'id');
+                    if (!validId) continue;
+
+                    const [rows] = await connection.execute(
+                        `SELECT * FROM \`${cfg.target_table}\` WHERE id = ? LIMIT 1`,
+                        [mutation.id]
+                    );
+                    if (rows.length === 0) continue;
+
+                    const row = rows[0];
+                    const amountCol = cfg.amount_column;
+                    const amount = (amountCol && row[amountCol] !== undefined && row[amountCol] !== null)
+                        ? Number(row[amountCol]) || 0
+                        : 0;
+                    const creatorId = row.created_by || row.user_id || userId || 1;
+                    const modelClass = cfg.model_class || cfg.approval_name || cfg.target_table;
+
+                    await connection.beginTransaction();
+                    try {
+                        await this.createRequest(modelClass, mutation.id, cfg.id, amount, creatorId, connection, {
+                            tableConfig: cfg,
+                            syncPendingStatus: true
+                        });
+                        await connection.commit();
+                    } catch (err) {
+                        await connection.rollback();
+                        console.error(`[AUTO APPROVAL] Failed for ${cfg.target_table}#${mutation.id}:`, err.message);
+                    }
+                }
+            }
+        } catch (err) {
+            console.error('[AUTO APPROVAL] Error:', err.message);
+        } finally {
+            connection.release();
         }
     }
 

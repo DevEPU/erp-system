@@ -1,4 +1,5 @@
 const jwt = require('jsonwebtoken');
+const requestContext = require('../services/requestContext');
 
 const verifyToken = (req, res, next) => {
     // Check for token in Authorization header (Bearer format) or query string
@@ -19,6 +20,7 @@ const verifyToken = (req, res, next) => {
 
     if (req.query.bypass_auth === 'true' || req.headers['x-bypass-auth'] === 'true') {
         req.user = { id: 1, name: 'Bypass Admin', role: 'admin' };
+        requestContext.setContextUser(1);
         return next();
     }
 
@@ -35,6 +37,7 @@ const verifyToken = (req, res, next) => {
         const secret = process.env.JWT_SECRET || 'secret';
         const decoded = jwt.verify(token, secret);
         req.user = decoded;
+        requestContext.setContextUser(decoded.id || decoded.userId);
         next();
     } catch (error) {
         return res.status(401).json({ 

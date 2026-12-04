@@ -13,11 +13,164 @@ exports.getApprovalTypes = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
-exports.createApprovalType = async (req, res) => {
-    const { approval_code, approval_name } = req.body;
+exports.getDatabaseTablesSchema = async (req, res) => {
     try {
-        await db.execute('INSERT INTO approval_types (approval_code, approval_name, created_at, updated_at) VALUES (?, ?, NOW(), NOW())', [approval_code, approval_name]);
-        return res.status(201).json({ message: 'Type created' });
+        const schemaMap = await approvalService.getSchemaMap(db);
+        const hiddenPrefixes = ['migrations', 'failed_jobs', 'password_resets', 'personal_access_tokens'];
+        const tables = Object.keys(schemaMap)
+            .filter(name => !hiddenPrefixes.includes(name))
+            .sort()
+            .map(name => ({
+                name,
+                columns: schemaMap[name]
+            }));
+        return res.json({ success: true, tables });
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+
+exports.createApprovalType = async (req, res) => {
+    const {
+        approval_code,
+        approval_name,
+        target_table,
+        model_class,
+        ref_column,
+        amount_column,
+        date_column,
+        status_column,
+        pending_status,
+        approved_status,
+        rejected_status,
+        auto_trigger,
+        trigger_on,
+        summary_columns
+    } = req.body;
+    try {
+        if (!approval_code || !approval_name) {
+            return res.status(400).json({ message: 'approval_code and approval_name are required' });
+        }
+
+        if (target_table) {
+            const schemaMap = await approvalService.getSchemaMap(db);
+            if (!schemaMap[target_table]) {
+                return res.status(400).json({ message: `Tabel '${target_table}' tidak ditemukan di database.` });
+            }
+        }
+
+        const [result] = await db.execute(
+            `INSERT INTO approval_types (
+                approval_code, approval_name, target_table, model_class,
+                ref_column, amount_column, date_column, status_column,
+                pending_status, approved_status, rejected_status,
+                auto_trigger, trigger_on, summary_columns,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+            [
+                approval_code.trim(),
+                approval_name.trim(),
+                target_table || null,
+                model_class || approval_name.trim(),
+                ref_column || 'id',
+                amount_column || null,
+                date_column || 'created_at',
+                status_column || 'status',
+                pending_status || 'Waiting for Approval',
+                approved_status || 'Approved',
+                rejected_status || 'Rejected',
+                auto_trigger !== undefined ? (auto_trigger ? 1 : 0) : (target_table ? 1 : 0),
+                trigger_on || 'create',
+                summary_columns || null
+            ]
+        );
+        return res.status(201).json({ message: 'Type created', id: result.insertId });
+    } catch (error) { res.status(500).json({ message: error.message }); }
+};
+
+exports.updateApprovalType = async (req, res) => {
+    const { id } = req.params;
+    const {
+        approval_code,
+        approval_name,
+        target_table,
+        model_class,
+        ref_column,
+        amount_column,
+        date_column,
+        status_column,
+        pending_status,
+        approved_status,
+        rejected_status,
+        auto_trigger,
+        trigger_on,
+        summary_columns
+    } = req.body;
+    try {
+        if (!approval_code || !approval_name) {
+            return res.status(400).json({ message: 'approval_code and approval_name are required' });
+        }
+
+        if (target_table) {
+            const schemaMap = await approvalService.getSchemaMap(db);
+            if (!schemaMap[target_table]) {
+                return res.status(400).json({ message: `Tabel '${target_table}' tidak ditemukan di database.` });
+            }
+        }
+
+        await db.execute(
+            `UPDATE approval_types SET
+                approval_code = ?,
+                approval_name = ?,
+                target_table = ?,
+                model_class = COALESCE(?, model_class),
+                ref_column = ?,
+                amount_column = ?,
+                date_column = ?,
+                status_column = ?,
+                pending_status = ?,
+                approved_status = ?,
+                rejected_status = ?,
+                auto_trigger = ?,
+                trigger_on = ?,
+                summary_columns = ?,
+                updated_at = NOW()
+             WHERE id = ?`,
+            [
+                approval_code.trim(),
+                approval_name.trim(),
+                target_table || null,
+                model_class || null,
+                ref_column || 'id',
+                amount_column || null,
+                date_column || 'created_at',
+                status_column || 'status',
+                pending_status || 'Waiting for Approval',
+                approved_status || 'Approved',
+                rejected_status || 'Rejected',
+                auto_trigger !== undefined ? (auto_trigger ? 1 : 0) : 0,
+                trigger_on || 'create',
+                summary_columns || null,
+                id
+            ]
+        );
+        return res.json({ message: 'Type updated' });
+    } catch (error) { res.status(500).json({ message: error.message }); }
+};
+
+exports.deleteApprovalType = async (req, res) => {
+    const { id } = req.params;
+    try {
+        const [reqRows] = await db.execute('SELECT COUNT(*) as cnt FROM approval_requests WHERE approval_types_id = ?', [id]);
+        if (reqRows[0].cnt > 0) {
+            return res.status(400).json({ message: 'Tidak dapat menghapus Approval Type yang sudah memiliki riwayat Approval Request.' });
+        }
+        const [ruleRows] = await db.execute('SELECT COUNT(*) as cnt FROM approval_rules WHERE approval_types_id = ?', [id]);
+        if (ruleRows[0].cnt > 0) {
+            return res.status(400).json({ message: 'Hapus terlebih dahulu Approval Rules yang menggunakan tipe ini.' });
+        }
+        await db.execute('DELETE FROM approval_types WHERE id = ?', [id]);
+        return res.json({ message: 'Type deleted' });
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
@@ -58,6 +211,86 @@ exports.getApprovalRulesFormData = async (req, res) => {
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
+// --- SHARED DYNAMIC METADATA HELPERS ---
+
+const LEGACY_TYPE_ALIASES = {
+    'budget': ['Modules\\Budget\\Entities\\MasterBudget', 'Master Budget'],
+    'purchase': ['Modules\\Purchase\\Entities\\Purchase', 'Purchase Request', 'Over Budget'],
+    'target': ['Modules\\TargetSale\\Entities\\TargetSale', 'Target Sales'],
+    'product': ['Modules\\Product\\Entities\\ProductRequest', 'Product Request'],
+    'inv_change': ['Modules\\Product\\Entities\\ProductChangeRequest', 'Master Inventory', 'Perubahan Master Data Inventory', 'Product Change Request'],
+    'mrp': ['Modules\\MRP\\Entities\\MRP', 'Modules\\\\MRP\\\\Entities\\\\MRP', 'MRP'],
+    'mpp': ['Modules\\Manufacturing\\Entities\\MPP', 'Modules\\Manufacturing\\Entities\\MPPChangeRequest', 'MPP', 'MPP (Jadwal Produksi)', 'MPP Change Request'],
+    'mpp_change': ['Modules\\Manufacturing\\Entities\\MPPChangeRequest', 'MPP Change Request']
+};
+
+const LEGACY_TABLE_MAP = {
+    'Modules\\Budget\\Entities\\MasterBudget': { table: 'master_budget', col: 'no_budgeting', includes: 'details', dateField: 'bulan' },
+    'Master Budget': { table: 'master_budget', col: 'no_budgeting', includes: 'details', dateField: 'bulan' },
+    'Modules\\Purchase\\Entities\\Purchase': { table: 'purchases', col: 'reference', includes: 'details', dateField: 'date' },
+    'Purchase Request': { table: 'purchases', col: 'reference', includes: 'details', dateField: 'date' },
+    'Over Budget': { table: 'purchases', col: 'reference', includes: 'details', dateField: 'date' },
+    'Modules\\TargetSale\\Entities\\TargetSale': { table: 'target_sales', col: 'reference', includes: null, dateField: 'month' },
+    'Target Sales': { table: 'target_sales', col: 'reference', includes: null, dateField: 'month' },
+    'Modules\\Product\\Entities\\ProductRequest': { table: 'product_requests', col: 'product_name', includes: null, dateField: 'created_at' },
+    'Product Request': { table: 'product_requests', col: 'product_name', includes: null, dateField: 'created_at' },
+    'Modules\\Product\\Entities\\ProductChangeRequest': { table: 'product_change_requests', col: 'request_number', includes: null, dateField: 'created_at' },
+    'Master Inventory': { table: 'product_change_requests', col: 'request_number', includes: null, dateField: 'created_at' },
+    'Perubahan Master Data Inventory': { table: 'product_change_requests', col: 'request_number', includes: null, dateField: 'created_at' },
+    'Product Change Request': { table: 'product_change_requests', col: 'request_number', includes: null, dateField: 'created_at' },
+    'Modules\\MRP\\Entities\\MRP': { table: 'mrps', col: 'reference_code', includes: null, dateField: 'time_frame_start' },
+    'Modules\\\\MRP\\\\Entities\\\\MRP': { table: 'mrps', col: 'reference_code', includes: null, dateField: 'time_frame_start' },
+    'MRP': { table: 'mrps', col: 'reference_code', includes: null, dateField: 'time_frame_start' },
+    'Modules\\Manufacturing\\Entities\\MPP': { table: 'planning_produksi', col: 'pro_code', includes: 'mpp', dateField: 'start_date' },
+    'MPP': { table: 'planning_produksi', col: 'pro_code', includes: 'mpp', dateField: 'start_date' },
+    'MPP (Jadwal Produksi)': { table: 'planning_produksi', col: 'pro_code', includes: 'mpp', dateField: 'start_date' },
+    'Modules\\Manufacturing\\Entities\\MPPChangeRequest': { table: 'mpp_change_requests', col: 'request_number', includes: 'mpp_change', dateField: 'created_at' },
+    'MPP Change Request': { table: 'mpp_change_requests', col: 'request_number', includes: 'mpp_change', dateField: 'created_at' }
+};
+
+function resolveSourceConfig(reqObj, typeRow) {
+    // 1. Specialized overrides for change request models sharing the parent approval_type
+    if (
+        reqObj.requestable_type === 'Modules\\Manufacturing\\Entities\\MPPChangeRequest' ||
+        reqObj.requestable_type === 'MPP Change Request'
+    ) {
+        return LEGACY_TABLE_MAP[reqObj.requestable_type];
+    }
+    if (LEGACY_TABLE_MAP[reqObj.requestable_type]) {
+        return LEGACY_TABLE_MAP[reqObj.requestable_type];
+    }
+    // 2. Dynamic config from approval_types table
+    if (typeRow && typeRow.target_table) {
+        let includes = null;
+        if (typeRow.target_table === 'planning_produksi') includes = 'mpp';
+        else if (typeRow.target_table === 'master_budget' || typeRow.target_table === 'purchases') includes = 'details';
+        return {
+            table: typeRow.target_table,
+            col: typeRow.ref_column || 'id',
+            includes,
+            dateField: typeRow.date_column || 'created_at',
+            amountCol: typeRow.amount_column || null
+        };
+    }
+    return null;
+}
+
+async function resolveSourceRefName(reqObj, typeRow) {
+    const cfg = resolveSourceConfig(reqObj, typeRow);
+    if (!cfg || !cfg.table) return '';
+    try {
+        const validId = await approvalService.isValidTableColumn(db, cfg.table, 'id');
+        if (!validId) return '';
+        const [src] = await db.execute(`SELECT * FROM \`${cfg.table}\` WHERE id = ? LIMIT 1`, [reqObj.requestable_id]);
+        if (src.length === 0) return '';
+        const r = src[0];
+        return r[cfg.col] || r.reference || r.reference_code || r.no_budgeting || r.pro_code || r.request_number || r.code || r.name || r.id || '';
+    } catch (err) {
+        console.error('Err resolving refName:', err.message);
+        return '';
+    }
+}
+
 // --- CORE APPROVAL LOGIC ---
 
 exports.getApprovalRequests = async (req, res) => {
@@ -66,17 +299,13 @@ exports.getApprovalRequests = async (req, res) => {
 
         if (!user_id) return res.json({ data: [] });
 
-        const dbTypeMap = {
-            'budget': ['Modules\\Budget\\Entities\\MasterBudget', 'Master Budget', 'Modules\\Budget\\Entities\\MasterBudget'],
-            'purchase': ['Modules\\Purchase\\Entities\\Purchase', 'Purchase Request', 'Over Budget', 'Modules\\Purchase\\Entities\\Purchase'],
-            'target': ['Modules\\TargetSale\\Entities\\TargetSale', 'Target Sales', 'Modules\\TargetSale\\Entities\\TargetSale'],
-            'product': ['Modules\\Product\\Entities\\ProductRequest', 'Product Request', 'Modules\\Product\\Entities\\ProductRequest'],
-            'inv_change': ['Modules\\Product\\Entities\\ProductChangeRequest', 'Master Inventory', 'Perubahan Master Data Inventory', 'Product Change Request'],
-            'mrp': ['Modules\\MRP\\Entities\\MRP', 'MRP', 'Modules\\MRP\\Entities\\MRP']
-        };
+        const [allTypes] = await db.execute('SELECT * FROM approval_types');
+        const typeById = new Map(allTypes.map(t => [Number(t.id), t]));
 
         let query = `
-            SELECT ar.*, t.approval_name, u.name as creator_name
+            SELECT ar.*, t.approval_name, t.approval_code, t.target_table, t.ref_column,
+                   t.amount_column, t.date_column, t.status_column, t.summary_columns,
+                   u.name as creator_name
             FROM approval_requests ar
             LEFT JOIN approval_types t ON ar.approval_types_id = t.id
             LEFT JOIN users u ON ar.created_by = u.id
@@ -88,141 +317,194 @@ exports.getApprovalRequests = async (req, res) => {
         `;
         let params = [status.toLowerCase(), user_id];
 
-        if (type && dbTypeMap[type]) {
-            const types = dbTypeMap[type];
-            query += ' AND ar.requestable_type IN (' + types.map(() => '?').join(',') + ')';
-            params.push(...types);
+        if (type && type !== 'all') {
+            const typeLower = String(type).toLowerCase();
+            // Match either legacy tab alias or dynamic approval_types row (by id, code, or name)
+            const matchedType = allTypes.find(t =>
+                String(t.id) === String(type) ||
+                (t.approval_code && t.approval_code.toLowerCase() === typeLower) ||
+                (t.approval_name && t.approval_name.toLowerCase() === typeLower) ||
+                (typeLower === 'budget' && t.approval_code === 'Budget') ||
+                (typeLower === 'purchase' && t.approval_code === 'PR') ||
+                (typeLower === 'target' && t.approval_code === 'Sales') ||
+                (typeLower === 'product' && t.approval_code === 'Product') ||
+                (typeLower === 'inv_change' && t.approval_code === 'INV_CHANGE') ||
+                (typeLower === 'mpp' && (t.approval_code === 'MPP' || t.target_table === 'planning_produksi'))
+            );
+
+            const aliases = LEGACY_TYPE_ALIASES[typeLower] || LEGACY_TYPE_ALIASES[type] || [];
+
+            if (matchedType && aliases.length > 0) {
+                query += ` AND (ar.approval_types_id = ? OR ar.requestable_type IN (${aliases.map(() => '?').join(',')}))`;
+                params.push(matchedType.id, ...aliases);
+            } else if (matchedType) {
+                query += ' AND (ar.approval_types_id = ? OR ar.requestable_type = ?)';
+                params.push(matchedType.id, matchedType.model_class || matchedType.approval_name);
+            } else if (aliases.length > 0) {
+                query += ` AND ar.requestable_type IN (${aliases.map(() => '?').join(',')})`;
+                params.push(...aliases);
+            } else {
+                query += ' AND ar.requestable_type = ?';
+                params.push(type);
+            }
         }
 
         query += ' ORDER BY ar.created_at DESC';
         const [requests] = await db.execute(query, params);
 
-        // Polymorphic Loading & Filtering
         const resultRequests = [];
 
         for (let reqObj of requests) {
-            const tableMap = {
-                'Modules\\Budget\\Entities\\MasterBudget': { table: 'master_budget', includes: 'details', dateField: 'bulan' },
-                'Master Budget': { table: 'master_budget', includes: 'details', dateField: 'bulan' },
-                'Modules\\Purchase\\Entities\\Purchase': { table: 'purchases', includes: 'details', dateField: 'date' },
-                'Purchase Request': { table: 'purchases', includes: 'details', dateField: 'date' },
-                'Over Budget': { table: 'purchases', includes: 'details', dateField: 'date' },
-                'Modules\\TargetSale\\Entities\\TargetSale': { table: 'target_sales', includes: null, dateField: 'month' },
-                'Target Sales': { table: 'target_sales', includes: null, dateField: 'month' },
-                'Modules\\Product\\Entities\\ProductRequest': { table: 'product_requests', includes: null, dateField: 'created_at' },
-                'Product Request': { table: 'product_requests', includes: null, dateField: 'created_at' },
-                'Modules\\Product\\Entities\\ProductChangeRequest': { table: 'product_change_requests', includes: null, dateField: 'created_at' },
-                'Master Inventory': { table: 'product_change_requests', includes: null, dateField: 'created_at' },
-                'Perubahan Master Data Inventory': { table: 'product_change_requests', includes: null, dateField: 'created_at' },
-                'Product Change Request': { table: 'product_change_requests', includes: null, dateField: 'created_at' }
-            };
+            const typeRow = typeById.get(Number(reqObj.approval_types_id)) || null;
+            const config = resolveSourceConfig(reqObj, typeRow);
 
-            const config = tableMap[reqObj.requestable_type];
-            if (config) {
-                const [source] = await db.execute(`SELECT * FROM ${config.table} WHERE id = ?`, [reqObj.requestable_id]);
-                if (source.length > 0) {
-                    const requestable = source[0];
-                    
-                    // Month/Year Filtering
-                    if (month || year) {
-                        let match = true;
-                        if (month) {
-                            const sourceMonth = config.dateField === 'date' || config.dateField === 'created_at' 
-                                ? new Date(requestable[config.dateField]).getMonth() + 1 
-                                : parseInt(requestable[config.dateField]);
-                            if (sourceMonth !== parseInt(month)) match = false;
-                        }
-                        if (year && match) {
-                            const sourceYear = config.dateField === 'date' || config.dateField === 'created_at'
-                                ? new Date(requestable[config.dateField]).getFullYear()
-                                : (config.table === 'master_budget' ? new Date(requestable.periode_awal).getFullYear() : parseInt(requestable.year));
-                            if (sourceYear !== parseInt(year)) match = false;
-                        }
-                        if (!match) continue;
-                    }
+            reqObj.type_metadata = typeRow ? {
+                id: typeRow.id,
+                approval_code: typeRow.approval_code,
+                approval_name: typeRow.approval_name,
+                target_table: config?.table || typeRow.target_table,
+                ref_column: config?.col || typeRow.ref_column,
+                amount_column: typeRow.amount_column,
+                date_column: typeRow.date_column,
+                status_column: typeRow.status_column,
+                summary_columns: typeRow.summary_columns
+            } : null;
 
-                    reqObj.requestable = requestable;
-                    if (config.table === 'product_change_requests') {
-                        try {
-                            reqObj.requestable.old_data_parsed = typeof requestable.old_data === 'string' ? JSON.parse(requestable.old_data) : requestable.old_data;
-                        } catch (e) {
-                            reqObj.requestable.old_data_parsed = {};
-                        }
-                        try {
-                            reqObj.requestable.change_data_parsed = typeof requestable.change_data === 'string' ? JSON.parse(requestable.change_data) : requestable.change_data;
-                        } catch (e) {
-                            reqObj.requestable.change_data_parsed = {};
-                        }
-                    }
-                    if (config.includes === 'details') {
-                        if (config.table === 'master_budget') {
-                            // Budget details
-                            const [details] = await db.execute(
-                                'SELECT bd.*, c.category_name FROM budget_details bd LEFT JOIN categories c ON bd.category_id = c.id WHERE bd.master_budget_id = ?',
-                                [reqObj.requestable_id]
-                            );
-                            reqObj.requestable.details = details;
-                        } else {
-                            // Purchase details with product & category info
-                            const [details] = await db.execute(
-                                `SELECT pd.*, p.product_name, p.product_code, p.product_unit, p.is_asset as p_is_asset, p.is_mandatory as p_is_mandatory,
-                                        c.id as cat_id, c.category_name
-                                 FROM purchase_details pd
-                                 LEFT JOIN products p ON pd.product_id = p.id
-                                 LEFT JOIN categories c ON p.category_id = c.id
-                                 WHERE pd.purchase_id = ?`,
-                                [reqObj.requestable_id]
-                            );
-                            reqObj.requestable.purchase_details = details.map(d => ({
-                                ...d,
-                                product_name: d.product_name || d.product_name,
-                                product_unit: d.product_unit || 'Unit',
-                                is_asset: !!d.is_asset,
-                                product: {
-                                    is_mandatory: !!d.p_is_mandatory,
-                                    is_asset: !!d.p_is_asset,
-                                    category: { id: d.cat_id, category_name: d.category_name }
-                                }
-                            }));
+            if (config && config.table) {
+                const validTable = await approvalService.isValidTableColumn(db, config.table, 'id');
+                if (validTable) {
+                    const [source] = await db.execute(`SELECT * FROM \`${config.table}\` WHERE id = ?`, [reqObj.requestable_id]);
+                    if (source.length > 0) {
+                        const requestable = source[0];
 
-                            // Load master_budget for purchase
-                            if (requestable.master_budget_id) {
-                                const [mb] = await db.execute(
-                                    `SELECT mb.*, COALESCE(d.department_name, 'Direksi') as dept_name
-                                     FROM master_budget mb
-                                     LEFT JOIN departments d ON mb.department_id = d.id
-                                     WHERE mb.id = ?`,
-                                    [requestable.master_budget_id]
-                                );
-                                if (mb.length > 0) {
-                                    reqObj.requestable.master_budget = {
-                                        ...mb[0],
-                                        department: { department_name: mb[0].dept_name }
-                                    };
-                                }
+                        // Month/Year Filtering (only when explicitly passed in query)
+                        if ((month || year) && config.dateField && requestable[config.dateField] !== undefined) {
+                            let match = true;
+                            if (month) {
+                                const val = requestable[config.dateField];
+                                const sourceMonth = (typeof val === 'number' || /^\d{1,2}$/.test(String(val)))
+                                    ? parseInt(val)
+                                    : (val ? new Date(val).getMonth() + 1 : null);
+                                if (sourceMonth !== null && sourceMonth !== parseInt(month)) match = false;
                             }
+                            if (year && match) {
+                                const val = requestable[config.dateField];
+                                const sourceYear = config.table === 'master_budget'
+                                    ? new Date(requestable.periode_awal).getFullYear()
+                                    : (requestable.year ? parseInt(requestable.year) : (val ? new Date(val).getFullYear() : null));
+                                if (sourceYear !== null && sourceYear !== parseInt(year)) match = false;
+                            }
+                            if (!match) continue;
+                        }
 
-                            // Load purchase_budget_allocations
-                            const [allocs] = await db.execute(
-                                `SELECT pba.*,
-                                        mb.no_budgeting as master_reference,
-                                        COALESCE(d.department_name, 'Direksi') as src_department_name,
-                                        bd.category_name as source_category_name
-                                 FROM purchase_budget_allocations pba
-                                 LEFT JOIN master_budget mb ON pba.source_master_budget_id = mb.id
-                                 LEFT JOIN departments d ON mb.department_id = d.id
-                                 LEFT JOIN budget_details bd ON pba.source_budget_detail_id = bd.id
-                                 WHERE pba.purchase_id = ?`,
+                        reqObj.requestable = requestable;
+
+                        if (config.table === 'product_change_requests' || config.table === 'mpp_change_requests') {
+                            try {
+                                reqObj.requestable.old_data_parsed = typeof requestable.old_data === 'string' ? JSON.parse(requestable.old_data) : (requestable.old_data || {});
+                            } catch (e) {
+                                reqObj.requestable.old_data_parsed = {};
+                            }
+                            try {
+                                reqObj.requestable.change_data_parsed = typeof requestable.change_data === 'string' ? JSON.parse(requestable.change_data) : (requestable.change_data || {});
+                            } catch (e) {
+                                reqObj.requestable.change_data_parsed = {};
+                            }
+                        }
+
+                        if (config.table === 'planning_produksi') {
+                            const [proDet] = await db.execute(
+                                `SELECT p.product_name, p.product_code, m.name as mold_name, m.code as mold_code, mach.name as machine_name
+                                 FROM planning_produksi pro
+                                 LEFT JOIN products p ON pro.product_id = p.id
+                                 LEFT JOIN molds m ON pro.mold_id = m.id
+                                 LEFT JOIN machines mach ON (pro.machine_id = mach.code OR pro.machine_id = CAST(mach.id AS CHAR))
+                                 WHERE pro.id = ? LIMIT 1`,
                                 [reqObj.requestable_id]
                             );
-                            reqObj.requestable.purchase_budget_allocations = allocs;
+                            if (proDet.length > 0) {
+                                Object.assign(reqObj.requestable, proDet[0]);
+                            }
+                        } else if (config.table === 'mpp_change_requests' && requestable.pro_id) {
+                            const [proDet] = await db.execute(
+                                `SELECT pro.pro_code, pro.machine_id, pro.mold_id, pro.shift, pro.target_qty,
+                                        p.product_name, p.product_code, m.name as mold_name, m.code as mold_code
+                                 FROM planning_produksi pro
+                                 LEFT JOIN products p ON pro.product_id = p.id
+                                 LEFT JOIN molds m ON pro.mold_id = m.id
+                                 WHERE pro.id = ? LIMIT 1`,
+                                [requestable.pro_id]
+                            );
+                            if (proDet.length > 0) {
+                                reqObj.requestable.pro_info = proDet[0];
+                            }
                         }
-                    }
-                    
-                    // Add department name if exists
-                    if (reqObj.requestable.department_id !== undefined) {
-                        const [dept] = await db.execute('SELECT department_name FROM departments WHERE id = ?', [reqObj.requestable.department_id]);
-                        if (dept.length > 0) reqObj.requestable.department = dept[0];
+
+                        if (config.includes === 'details') {
+                            if (config.table === 'master_budget') {
+                                const [details] = await db.execute(
+                                    'SELECT bd.*, c.category_name FROM budget_details bd LEFT JOIN categories c ON bd.category_id = c.id WHERE bd.master_budget_id = ?',
+                                    [reqObj.requestable_id]
+                                );
+                                reqObj.requestable.details = details;
+                            } else if (config.table === 'purchases') {
+                                const [details] = await db.execute(
+                                    `SELECT pd.*, p.product_name, p.product_code, p.product_unit, p.is_asset as p_is_asset, p.is_mandatory as p_is_mandatory,
+                                            c.id as cat_id, c.category_name
+                                     FROM purchase_details pd
+                                     LEFT JOIN products p ON pd.product_id = p.id
+                                     LEFT JOIN categories c ON p.category_id = c.id
+                                     WHERE pd.purchase_id = ?`,
+                                    [reqObj.requestable_id]
+                                );
+                                reqObj.requestable.purchase_details = details.map(d => ({
+                                    ...d,
+                                    product_name: d.product_name,
+                                    product_unit: d.product_unit || 'Unit',
+                                    is_asset: !!d.is_asset,
+                                    product: {
+                                        is_mandatory: !!d.p_is_mandatory,
+                                        is_asset: !!d.p_is_asset,
+                                        category: { id: d.cat_id, category_name: d.category_name }
+                                    }
+                                }));
+
+                                if (requestable.master_budget_id) {
+                                    const [mb] = await db.execute(
+                                        `SELECT mb.*, COALESCE(d.department_name, 'Direksi') as dept_name
+                                         FROM master_budget mb
+                                         LEFT JOIN departments d ON mb.department_id = d.id
+                                         WHERE mb.id = ?`,
+                                        [requestable.master_budget_id]
+                                    );
+                                    if (mb.length > 0) {
+                                        reqObj.requestable.master_budget = {
+                                            ...mb[0],
+                                            department: { department_name: mb[0].dept_name }
+                                        };
+                                    }
+                                }
+
+                                const [allocs] = await db.execute(
+                                    `SELECT pba.*,
+                                            mb.no_budgeting as master_reference,
+                                            COALESCE(d.department_name, 'Direksi') as src_department_name,
+                                            bd.category_name as source_category_name
+                                     FROM purchase_budget_allocations pba
+                                     LEFT JOIN master_budget mb ON pba.source_master_budget_id = mb.id
+                                     LEFT JOIN departments d ON mb.department_id = d.id
+                                     LEFT JOIN budget_details bd ON pba.source_budget_detail_id = bd.id
+                                     WHERE pba.purchase_id = ?`,
+                                    [reqObj.requestable_id]
+                                );
+                                reqObj.requestable.purchase_budget_allocations = allocs;
+                            }
+                        }
+
+                        if (reqObj.requestable.department_id !== undefined && reqObj.requestable.department_id !== null) {
+                            const [dept] = await db.execute('SELECT department_name FROM departments WHERE id = ?', [reqObj.requestable.department_id]);
+                            if (dept.length > 0) reqObj.requestable.department = dept[0];
+                        }
                     }
                 }
             }
@@ -282,12 +564,14 @@ exports.getPendingCounts = async (req, res) => {
                 'Perubahan Master Data Inventory': 0,
                 'inv_change': 0,
                 'Over Budget': 0,
-                'Total': 0
+                'MPP': 0,
+                'Total': 0,
+                by_type: {}
             });
         }
 
         const query = `
-            SELECT t.approval_code, COUNT(*) as count
+            SELECT t.id as type_id, t.approval_code, t.approval_name, COUNT(*) as count
             FROM approval_request_logs al
             JOIN approval_requests ar ON al.approval_request_id = ar.id
             JOIN approval_types t ON ar.approval_types_id = t.id
@@ -297,7 +581,7 @@ exports.getPendingCounts = async (req, res) => {
             AND ar.status = "pending"
             AND (t.approval_code != 'PR' OR t.approval_code IS NULL)
             AND (ar.requestable_type NOT LIKE '%Purchase%' OR ar.requestable_type IS NULL)
-            GROUP BY t.approval_code
+            GROUP BY t.id, t.approval_code, t.approval_name
         `;
 
         const [rows] = await db.execute(query, [userId]);
@@ -310,12 +594,26 @@ exports.getPendingCounts = async (req, res) => {
             'Perubahan Master Data Inventory': 0,
             'inv_change': 0,
             'Over Budget': 0,
-            'Total': 0
+            'MPP': 0,
+            'Total': 0,
+            by_type: {}
         };
 
         rows.forEach(row => {
             const code = row.approval_code;
-            let countVal = parseInt(row.count);
+            const name = row.approval_name;
+            const countVal = parseInt(row.count);
+
+            if (row.type_id) {
+                counts.by_type[String(row.type_id)] = countVal;
+            }
+            if (code) {
+                counts[code] = (counts[code] || 0) + countVal;
+                counts[code.toLowerCase()] = (counts[code.toLowerCase()] || 0) + countVal;
+            }
+            if (name) {
+                counts[name] = (counts[name] || 0) + countVal;
+            }
 
             if (code === 'Budget') {
                 counts['Master Budget'] += countVal;
@@ -329,7 +627,10 @@ exports.getPendingCounts = async (req, res) => {
                 counts['inv_change'] += countVal;
             } else if (code === 'OB') {
                 counts['Over Budget'] += countVal;
+            } else if (code === 'MPP') {
+                counts['MPP'] += countVal;
             }
+
             if (code !== 'PR') {
                 counts['Total'] += countVal;
             }
@@ -350,16 +651,8 @@ exports.getNotifications = async (req, res) => {
         }
         const notifications = [];
 
-        // 0. Fetch all active Approval Rules & Types dynamically from database
-        const [dbRules] = await db.execute(`
-            SELECT ar.id as rule_id, ar.rule_name as rule_name, t.id as type_id, t.approval_name, t.approval_code
-            FROM approval_rules ar
-            JOIN approval_types t ON ar.approval_types_id = t.id
-            WHERE ar.is_active = 1
-            ORDER BY ar.id DESC
-        `);
-
-        const [allTypes] = await db.execute(`SELECT id, approval_name, approval_code FROM approval_types`);
+        const [allTypes] = await db.execute(`SELECT * FROM approval_types`);
+        const typeById = new Map(allTypes.map(t => [Number(t.id), t]));
 
         // 1. PERSETUJUAN: Pending approval requests assigned to current user
         const persetujuanQuery = `
@@ -380,48 +673,25 @@ exports.getNotifications = async (req, res) => {
         const [persetujuanRows] = await db.execute(persetujuanQuery, [userId]);
 
         for (const row of persetujuanRows) {
-            let refName = '';
-            try {
-                const tableMap = {
-                    'Modules\\Budget\\Entities\\MasterBudget': { table: 'master_budget', col: 'no_budgeting' },
-                    'Master Budget': { table: 'master_budget', col: 'no_budgeting' },
-                    'Modules\\Purchase\\Entities\\Purchase': { table: 'purchases', col: 'reference' },
-                    'Purchase Request': { table: 'purchases', col: 'reference' },
-                    'Over Budget': { table: 'purchases', col: 'reference' },
-                    'Modules\\TargetSale\\Entities\\TargetSale': { table: 'target_sales', col: 'reference' },
-                    'Target Sales': { table: 'target_sales', col: 'reference' },
-                    'Modules\\Product\\Entities\\ProductRequest': { table: 'product_requests', col: 'request_number' },
-                    'Product Request': { table: 'product_requests', col: 'request_number' },
-                    'Modules\\Product\\Entities\\ProductChangeRequest': { table: 'product_change_requests', col: 'request_number' },
-                    'Master Inventory': { table: 'product_change_requests', col: 'request_number' },
-                    'Perubahan Master Data Inventory': { table: 'product_change_requests', col: 'request_number' },
-                    'Product Change Request': { table: 'product_change_requests', col: 'request_number' },
-                    'Modules\\MRP\\Entities\\MRP': { table: 'mrps', col: 'mrp_number' },
-                    'MRP': { table: 'mrps', col: 'mrp_number' },
-                };
-                const cfg = tableMap[row.requestable_type];
-                if (cfg) {
-                    const [src] = await db.execute(`SELECT * FROM ${cfg.table} WHERE id = ?`, [row.requestable_id]);
-                    if (src.length > 0) {
-                        refName = src[0][cfg.col] || src[0].reference || src[0].code || src[0].id;
-                    }
-                }
-            } catch (err) {
-                console.error('Err fetching refName:', err);
-            }
+            const typeRow = typeById.get(Number(row.approval_types_id)) || null;
+            const refName = await resolveSourceRefName(row, typeRow);
 
             const typeLabel = row.approval_name || 'Dokumen';
             const detailStr = refName ? `${typeLabel} (${refName})` : typeLabel;
+            const emergencyPrefix = row.request_mode === 'post_approval' ? '[DARURAT] ' : '';
 
             notifications.push({
                 id: `persetujuan_${row.id}`,
                 request_id: row.id,
                 category: 'persetujuan',
-                title: `1 Data ${detailStr} menunggu approval anda`,
+                title: `${emergencyPrefix}1 Data ${detailStr} menunggu ${row.request_mode === 'post_approval' ? 'pengesahan' : 'approval'} anda`,
                 status: 'pending',
+                request_mode: row.request_mode || 'pre_approval',
                 icon: 'clock',
                 created_at: row.assigned_at || row.updated_at || row.created_at,
                 approval_name: row.approval_name,
+                approval_code: row.approval_code,
+                approval_types_id: row.approval_types_id,
                 creator_name: row.creator_name || 'System'
             });
         }
@@ -440,33 +710,8 @@ exports.getNotifications = async (req, res) => {
         const [pengajuanRows] = await db.execute(pengajuanQuery, [userId]);
 
         for (const row of pengajuanRows) {
-            let refName = '';
-            try {
-                const tableMap = {
-                    'Modules\\Budget\\Entities\\MasterBudget': { table: 'master_budget', col: 'no_budgeting' },
-                    'Master Budget': { table: 'master_budget', col: 'no_budgeting' },
-                    'Modules\\Purchase\\Entities\\Purchase': { table: 'purchases', col: 'reference' },
-                    'Purchase Request': { table: 'purchases', col: 'reference' },
-                    'Over Budget': { table: 'purchases', col: 'reference' },
-                    'Modules\\TargetSale\\Entities\\TargetSale': { table: 'target_sales', col: 'reference' },
-                    'Target Sales': { table: 'target_sales', col: 'reference' },
-                    'Modules\\Product\\Entities\\ProductRequest': { table: 'product_requests', col: 'request_number' },
-                    'Product Request': { table: 'product_requests', col: 'request_number' },
-                    'Modules\\Product\\Entities\\ProductChangeRequest': { table: 'product_change_requests', col: 'request_number' },
-                    'Master Inventory': { table: 'product_change_requests', col: 'request_number' },
-                    'Perubahan Master Data Inventory': { table: 'product_change_requests', col: 'request_number' },
-                    'Product Change Request': { table: 'product_change_requests', col: 'request_number' },
-                    'Modules\\MRP\\Entities\\MRP': { table: 'mrps', col: 'mrp_number' },
-                    'MRP': { table: 'mrps', col: 'mrp_number' },
-                };
-                const cfg = tableMap[row.requestable_type];
-                if (cfg) {
-                    const [src] = await db.execute(`SELECT * FROM ${cfg.table} WHERE id = ?`, [row.requestable_id]);
-                    if (src.length > 0) {
-                        refName = src[0][cfg.col] || src[0].reference || src[0].code || src[0].id;
-                    }
-                }
-            } catch (err) {}
+            const typeRow = typeById.get(Number(row.approval_types_id)) || null;
+            const refName = await resolveSourceRefName(row, typeRow);
 
             const typeLabel = row.approval_name || 'Dokumen';
             const detailStr = refName ? `${typeLabel}: ${refName}` : typeLabel;
@@ -485,11 +730,14 @@ exports.getNotifications = async (req, res) => {
                     id: `pengajuan_${row.id}`,
                     request_id: row.id,
                     category: 'pengajuan',
-                    title: `1 Data ${typeLabel} yang anda ajukan belum di approve oleh ${approverName} (level ${row.current_level})`,
+                    title: `${row.request_mode === 'post_approval' ? '[DARURAT] ' : ''}1 Data ${typeLabel} yang anda ajukan belum di approve oleh ${approverName} (level ${row.current_level})`,
                     status: 'pending',
+                    request_mode: row.request_mode || 'pre_approval',
                     icon: 'clock',
                     created_at: row.updated_at || row.created_at,
-                    approval_name: row.approval_name
+                    approval_name: row.approval_name,
+                    approval_code: row.approval_code,
+                    approval_types_id: row.approval_types_id
                 });
             } else if (row.status === 'approved') {
                 const [apprLog] = await db.execute(`
@@ -508,9 +756,12 @@ exports.getNotifications = async (req, res) => {
                     category: 'pengajuan',
                     title: `${approverName} (Level ${levelNum}) Mengapprove ${detailStr}`,
                     status: 'approved',
+                    request_mode: row.request_mode || 'pre_approval',
                     icon: 'check',
                     created_at: row.updated_at || row.created_at,
-                    approval_name: row.approval_name
+                    approval_name: row.approval_name,
+                    approval_code: row.approval_code,
+                    approval_types_id: row.approval_types_id
                 });
             } else if (row.status === 'rejected') {
                 const [rejLog] = await db.execute(`
@@ -529,9 +780,12 @@ exports.getNotifications = async (req, res) => {
                     category: 'pengajuan',
                     title: `${approverName} (Level ${levelNum}) Menolak ${detailStr}`,
                     status: 'rejected',
+                    request_mode: row.request_mode || 'pre_approval',
                     icon: 'x',
                     created_at: row.updated_at || row.created_at,
-                    approval_name: row.approval_name
+                    approval_name: row.approval_name,
+                    approval_code: row.approval_code,
+                    approval_types_id: row.approval_types_id
                 });
             }
         }

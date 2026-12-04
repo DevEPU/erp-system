@@ -1,5 +1,6 @@
 const mysql = require('mysql2/promise');
 const path = require('path');
+const requestContext = require('../services/requestContext');
 require('dotenv').config({ path: path.resolve(__dirname, '../../.env') });
 
 let dbConfig = {
@@ -51,11 +52,16 @@ pool.execute = async (sql, params) => {
   const sanitized = sanitizeParams(params);
   console.log(`[DB DEBUG] Executing SQL: ${sql.substring(0, 100)}...`);
   console.log(`[DB DEBUG] Param count: ${sanitized ? sanitized.length : 0}`);
-  return originalExecute(sql, sanitized);
+  const res = await originalExecute(sql, sanitized);
+  requestContext.inspectAndRecordSql(sql, sanitized, res[0]);
+  return res;
 };
 
 pool.query = async (sql, params) => {
-  return originalQuery(sql, sanitizeParams(params));
+  const sanitized = sanitizeParams(params);
+  const res = await originalQuery(sql, sanitized);
+  requestContext.inspectAndRecordSql(sql, sanitized, res[0]);
+  return res;
 };
 
 pool.getConnection = async () => {
@@ -68,11 +74,16 @@ pool.getConnection = async () => {
     const sanitized = sanitizeParams(params);
     console.log(`[DB DEBUG CONN] Executing SQL: ${sql.substring(0, 100)}...`);
     console.log(`[DB DEBUG CONN] Param count: ${sanitized ? sanitized.length : 0}`);
-    return connExecute(sql, sanitized);
+    const res = await connExecute(sql, sanitized);
+    requestContext.inspectAndRecordSql(sql, sanitized, res[0]);
+    return res;
   };
   
   connection.query = async (sql, params) => {
-    return connQuery(sql, sanitizeParams(params));
+    const sanitized = sanitizeParams(params);
+    const res = await connQuery(sql, sanitized);
+    requestContext.inspectAndRecordSql(sql, sanitized, res[0]);
+    return res;
   };
   
   return connection;

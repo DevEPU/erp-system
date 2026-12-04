@@ -32,6 +32,7 @@ interface PlanDetail {
   start_date: string;
   end_date: string;
   status: string;
+  downtime_reason?: string;
   note?: string;
   total_ok: number;
   total_ng: number;
@@ -45,6 +46,7 @@ interface PlanDetail {
   materialIssuances: MaterialIssuance[];
   vendorClaims: VendorClaim[];
   replacements: Replacement[];
+  changeRequests?: any[];
 }
 
 interface OutputLog {
@@ -109,6 +111,12 @@ const fmtTime = (d?: string) => d ? d.toString().replace("T", " ").substring(0, 
 
 const getStatusBadge = (status: string) => {
   const s = status?.toLowerCase() || "";
+  if (s.includes("waiting for approval"))
+    return <span className="px-3 py-1 bg-violet-100 text-violet-700 text-[10px] font-black rounded-full uppercase tracking-wider flex items-center gap-1 w-fit"><Clock size={11} /> Menunggu Approval</span>;
+  if (s.includes("rejected"))
+    return <span className="px-3 py-1 bg-rose-100 text-rose-700 text-[10px] font-black rounded-full uppercase tracking-wider flex items-center gap-1 w-fit"><XCircle size={11} /> Ditolak</span>;
+  if (s.includes("pause"))
+    return <span className="px-3 py-1 bg-orange-100 text-orange-700 text-[10px] font-black rounded-full uppercase tracking-wider flex items-center gap-1 w-fit"><AlertTriangle size={11} /> Pause / Kendala</span>;
   if (s.includes("selesai") || s.includes("done"))
     return <span className="px-3 py-1 bg-emerald-100 text-emerald-700 text-[10px] font-black rounded-full uppercase tracking-wider flex items-center gap-1 w-fit"><CheckCircle2 size={11} /> Selesai</span>;
   if (s.includes("berjalan") || s.includes("wip"))
@@ -167,6 +175,10 @@ export default function PlanningProduksiDetailPage() {
   const [editMachineId, setEditMachineId] = useState("");
   const [editMoldId, setEditMoldId] = useState("");
   const [editStatus, setEditStatus] = useState("");
+  const [editDowntimeReason, setEditDowntimeReason] = useState("");
+  const [editIsEmergency, setEditIsEmergency] = useState(false);
+  const [editDowntimeCategory, setEditDowntimeCategory] = useState("Mesin Rusak");
+  const [editOldMachineMaintenance, setEditOldMachineMaintenance] = useState(false);
   const [submittingEdit, setSubmittingEdit] = useState(false);
 
   const toggleStep = (i: number) => setExpandedSteps(p => ({ ...p, [i]: !p[i] }));
@@ -238,6 +250,10 @@ export default function PlanningProduksiDetailPage() {
     setEditMachineId(plan.machine_code || plan.machine_id || "");
     setEditMoldId(plan.mold_id ? String(plan.mold_id) : "");
     setEditStatus(plan.status);
+    setEditDowntimeReason(plan.downtime_reason || "");
+    setEditIsEmergency(false);
+    setEditDowntimeCategory("Mesin Rusak");
+    setEditOldMachineMaintenance(false);
     setIsEditModalOpen(true);
   };
 
@@ -245,20 +261,31 @@ export default function PlanningProduksiDetailPage() {
     e.preventDefault();
     if (!plan) return;
 
+    if ((editIsEmergency || editStatus === "Pause") && !editDowntimeReason.trim()) {
+      alert("Harap isi Alasan Kendala / Kejadian Darurat terlebih dahulu.");
+      return;
+    }
+
     setSubmittingEdit(true);
+    const origMachine = plan.machine_code || plan.machine_id || "";
     const payload = {
       operator_name: editOperatorName.trim(),
       shift: editShift.replace("Shift ", ""),
       target_qty: Number(editTargetQty),
       machine_id: editMachineId,
       mold_id: editMoldId ? Number(editMoldId) : null,
-      status: editStatus
+      status: editStatus,
+      downtime_reason: editDowntimeReason.trim() || null,
+      emergency_reason: editDowntimeReason.trim() || null,
+      downtime_category: (editIsEmergency || editStatus === "Pause") ? editDowntimeCategory : null,
+      is_emergency: editIsEmergency,
+      set_old_machine_maintenance: editOldMachineMaintenance && editMachineId !== origMachine
     };
 
     try {
       const res = await api.express.put(`/manufacturing/planning-produksi/${plan.id}`, payload);
       if (res && res.data && res.data.success) {
-        alert("MPP berhasil diperbarui!");
+        alert(res.data.message || "MPP berhasil diperbarui!");
         setIsEditModalOpen(false);
         fetchDetail();
       }
@@ -267,6 +294,24 @@ export default function PlanningProduksiDetailPage() {
       alert(err.response?.data?.message || err.message || "Gagal memperbarui MPP.");
     } finally {
       setSubmittingEdit(false);
+    }
+  };
+
+  const handlePauseMpp = async () => {
+    if (!plan) return;
+    const reason = prompt(`Hentikan sementara (Pause) ${plan.pro_code}?\nMasukkan alasan kendala (Kecelakaan Kerja / Mesin Rusak / Mold Repair):`);
+    if (!reason || !reason.trim()) return;
+    try {
+      const res = await api.express.post(`/manufacturing/planning-produksi/${plan.id}/pause`, {
+        downtime_reason: reason.trim(),
+        downtime_category: "Darurat Lapangan"
+      });
+      if (res && res.data && res.data.success) {
+        alert(res.data.message || "MPP berhasil di-Pause.");
+        fetchDetail();
+      }
+    } catch (err: any) {
+      alert(err.response?.data?.message || err.message || "Gagal pause MPP.");
     }
   };
 
@@ -391,7 +436,11 @@ export default function PlanningProduksiDetailPage() {
           </button>
           <button onClick={openEditModal}
             className="flex items-center gap-1.5 px-4 py-2 bg-blue-50 hover:bg-blue-100 text-blue-600 border border-blue-200 rounded-xl text-xs font-black transition-all">
-            <Edit size={12} /> Edit
+            <Edit size={12} /> Edit / Darurat
+          </button>
+          <button onClick={handlePauseMpp}
+            className="flex items-center gap-1.5 px-4 py-2 bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 rounded-xl text-xs font-black transition-all">
+            <AlertTriangle size={12} /> Pause Kendala
           </button>
           <button onClick={handleDeletePlan}
             className="flex items-center gap-1.5 px-4 py-2 bg-rose-50 hover:bg-rose-100 text-rose-600 border border-rose-200 rounded-xl text-xs font-black transition-all">
@@ -429,9 +478,36 @@ export default function PlanningProduksiDetailPage() {
                 </div>
               </div>
             </div>
-            {plan.note && (
-              <div className="ml-1 px-4 py-2 bg-amber-50 border border-amber-100 rounded-2xl text-xs font-semibold text-amber-700 max-w-xl">
-                📝 {plan.note}
+            {(plan.note || plan.downtime_reason || (plan.changeRequests && plan.changeRequests.length > 0)) && (
+              <div className="space-y-2 max-w-2xl">
+                {plan.note && (
+                  <div className="ml-1 px-4 py-2 bg-amber-50 border border-amber-100 rounded-2xl text-xs font-semibold text-amber-700">
+                    📝 {plan.note}
+                  </div>
+                )}
+                {plan.downtime_reason && (
+                  <div className="ml-1 px-4 py-2 bg-orange-50 border border-orange-200 rounded-2xl text-xs font-bold text-orange-800 flex items-center gap-2">
+                    <AlertTriangle size={14} className="shrink-0" />
+                    <span>Kendala / Downtime: {plan.downtime_reason}</span>
+                  </div>
+                )}
+                {plan.changeRequests && plan.changeRequests.length > 0 && (
+                  <div className="ml-1 px-4 py-2.5 bg-indigo-50/70 border border-indigo-200 rounded-2xl text-xs space-y-1">
+                    <p className="font-black text-indigo-800 uppercase tracking-wider text-[10px]">
+                      Riwayat Perubahan / Pengesahan Darurat ({plan.changeRequests.length}):
+                    </p>
+                    {plan.changeRequests.slice(0, 3).map((cr: any) => (
+                      <div key={cr.id} className="flex items-center justify-between gap-3 text-[11px] text-indigo-900">
+                        <span>
+                          <strong>{cr.request_number}</strong> · {cr.is_emergency ? "🚨 DARURAT" : "Perubahan"} ({cr.downtime_category || "-"}) — &ldquo;{cr.reason}&rdquo;
+                        </span>
+                        <span className={`px-2 py-0.5 rounded font-black uppercase text-[9px] shrink-0 ${cr.status === "Approved" ? "bg-emerald-100 text-emerald-700" : cr.status === "Rejected" ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800"}`}>
+                          {cr.status}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -1118,6 +1194,8 @@ export default function PlanningProduksiDetailPage() {
                     onChange={(e) => setEditStatus(e.target.value)}
                     className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none"
                   >
+                    <option value="Waiting for Approval">Waiting for Approval</option>
+                    <option value="Rencana">Rencana</option>
                     <option value="Menunggu WO">Menunggu WO</option>
                     <option value="Menunggu Realisasi Bahan Baku">Menunggu Realisasi</option>
                     <option value="Menunggu Molding">Menunggu Molding</option>
@@ -1125,6 +1203,7 @@ export default function PlanningProduksiDetailPage() {
                     <option value="Menunggu Perbaikan">Menunggu Perbaikan</option>
                     <option value="Menunggu Penarikan FG">Menunggu Penarikan FG</option>
                     <option value="Dalam Produksi">Dalam Produksi</option>
+                    <option value="Pause">Pause (Dihentikan Sementara)</option>
                     <option value="Selesai">Selesai</option>
                   </select>
                 </div>
@@ -1156,6 +1235,63 @@ export default function PlanningProduksiDetailPage() {
                     ))}
                   </select>
                 </div>
+              </div>
+
+              {/* Hybrid Emergency Override & Downtime Reason */}
+              <div className={`rounded-2xl p-4 border space-y-3 transition-all ${editIsEmergency ? "bg-red-50/70 border-red-200" : "bg-amber-50/40 border-amber-200/70"}`}>
+                <label className="flex items-center gap-2.5 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editIsEmergency}
+                    onChange={(e) => setEditIsEmergency(e.target.checked)}
+                    className="w-4 h-4 rounded text-red-600 focus:ring-red-500 border-gray-300"
+                  />
+                  <span className={`text-xs font-black uppercase tracking-wider ${editIsEmergency ? "text-red-700" : "text-gray-700"}`}>
+                    Mode Darurat (Emergency Override — Jalan Langsung &amp; Post-Approval)
+                  </span>
+                </label>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-gray-500 uppercase tracking-wider">Kategori Kendala</label>
+                    <select
+                      value={editDowntimeCategory}
+                      onChange={(e) => setEditDowntimeCategory(e.target.value)}
+                      className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-bold outline-none"
+                    >
+                      <option value="Mesin Rusak">Mesin Rusak / Breakdown</option>
+                      <option value="Mold dalam Perbaikan">Mold dalam Perbaikan</option>
+                      <option value="Kecelakaan Kerja">Kecelakaan Kerja / K3</option>
+                      <option value="Operator Berhalangan">Operator Sakit / Berhalangan</option>
+                      <option value="Tunggu Material / Lainnya">Tunggu Material / Lainnya</option>
+                    </select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[10px] font-black text-gray-500 uppercase tracking-wider">
+                      Alasan / Catatan Kendala {(editIsEmergency || editStatus === "Pause") && <span className="text-red-500">*</span>}
+                    </label>
+                    <input
+                      type="text"
+                      value={editDowntimeReason}
+                      onChange={(e) => setEditDowntimeReason(e.target.value)}
+                      required={editIsEmergency || editStatus === "Pause"}
+                      placeholder="Contoh: Nozzle mesin rusak, pindah ke MC-12"
+                      className="w-full px-3 py-2 bg-white border border-gray-200 rounded-xl text-xs font-semibold outline-none"
+                    />
+                  </div>
+                </div>
+
+                {editMachineId !== (plan.machine_code || plan.machine_id || "") && (
+                  <label className="flex items-center gap-2 text-xs font-bold text-red-700 cursor-pointer pt-1">
+                    <input
+                      type="checkbox"
+                      checked={editOldMachineMaintenance}
+                      onChange={(e) => setEditOldMachineMaintenance(e.target.checked)}
+                      className="w-4 h-4 rounded text-red-600"
+                    />
+                    <span>Tandai mesin lama ({plan.machine_code || plan.machine_id}) sebagai Maintenance</span>
+                  </label>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-6 border-t border-gray-100">

@@ -401,6 +401,9 @@ export default function ApprovalSettingsPage() {
                   <th className="px-6 py-4 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
                     Type Name
                   </th>
+                  <th className="px-6 py-4 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
+                    Target Tabel / Mode
+                  </th>
                   <th className="px-6 py-4 text-center text-xs font-semibold text-gray-500 uppercase tracking-wider">
                     Action
                   </th>
@@ -415,6 +418,9 @@ export default function ApprovalSettingsPage() {
                       </td>
                       <td className="px-6 py-4">
                         <div className="h-4 w-48 bg-gray-200 rounded"></div>
+                      </td>
+                      <td className="px-6 py-4">
+                        <div className="h-4 w-32 bg-gray-200 rounded"></div>
                       </td>
                       <td className="px-6 py-4 text-center">
                         <div className="h-4 w-12 bg-gray-200 rounded mx-auto"></div>
@@ -432,6 +438,26 @@ export default function ApprovalSettingsPage() {
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700 font-medium italic">
                         {type.approval_name}
+                      </td>
+                      <td className="px-6 py-4 whitespace-nowrap text-xs">
+                        {type.target_table ? (
+                          <div className="flex items-center gap-2">
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-mono font-bold border border-slate-200">
+                              {type.target_table}
+                            </span>
+                            {type.auto_trigger ? (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold uppercase text-[10px]">
+                                Auto
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-600 font-bold uppercase text-[10px]">
+                                Integrated
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-gray-400 italic">Manual / Legacy</span>
+                        )}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-center text-sm font-medium">
                         <div className="flex items-center justify-center gap-2">
@@ -457,7 +483,7 @@ export default function ApprovalSettingsPage() {
                 ) : (
                   <tr>
                     <td
-                      colSpan={3}
+                      colSpan={4}
                       className="px-6 py-10 text-center text-gray-500"
                     >
                       Data type tidak ditemukan.

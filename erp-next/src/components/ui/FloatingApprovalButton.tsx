@@ -13,9 +13,12 @@ type NotificationItem = {
   category: "pengajuan" | "persetujuan";
   title: string;
   status: "pending" | "approved" | "rejected";
+  request_mode?: string;
   icon: string;
   created_at: string;
   approval_name?: string;
+  approval_code?: string;
+  approval_types_id?: number;
   creator_name?: string;
 };
 
@@ -163,19 +166,24 @@ export default function FloatingApprovalButton() {
     setIsOpen(false);
     let tab = "budget";
     const nameLower = (item.approval_name || "").toLowerCase();
-    if (nameLower.includes("purchase") || nameLower.includes("pr") || nameLower.includes("over budget")) {
+    const codeLower = (item.approval_code || "").toLowerCase();
+    if (nameLower.includes("purchase") || codeLower === "pr" || nameLower.includes("over budget")) {
       tab = "purchase";
-    } else if (nameLower.includes("target") || nameLower.includes("sales")) {
+    } else if (nameLower.includes("target") || codeLower === "sales") {
       tab = "target";
-    } else if (nameLower.includes("inventory") || nameLower.includes("master data") || nameLower.includes("inv_change")) {
+    } else if (nameLower.includes("inventory") || nameLower.includes("master data") || codeLower === "inv_change") {
       tab = "inv_change";
-    } else if (nameLower.includes("product")) {
+    } else if (nameLower.includes("product") && codeLower !== "mpp") {
       tab = "product";
+    } else if (codeLower === "mpp" || nameLower.includes("mpp") || nameLower.includes("jadwal produksi")) {
+      tab = "mpp";
     } else if (nameLower.includes("mrp")) {
       router.push("/manufacturing/mrp");
       return;
+    } else if (item.approval_code) {
+      tab = item.approval_code;
     }
-    router.push(`/budgeting/approval-request?tab=${tab}`);
+    router.push(`/budgeting/approval-request?tab=${encodeURIComponent(tab)}`);
   };
 
   const getIconComponent = (item: NotificationItem) => {

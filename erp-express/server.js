@@ -1,6 +1,8 @@
 const express = require('express');
 const cors = require('cors');
 const dotenv = require('dotenv');
+const requestContext = require('./src/services/requestContext');
+const approvalService = require('./src/services/approvalService');
 
 dotenv.config();
 
@@ -21,10 +23,29 @@ app.use(cors({
     credentials: true
 }));
 
-// Request Logger
+// Request Logger & Dynamic Approval Context
 app.use((req, res, next) => {
     console.log(`[EXPRESS REQUEST] ${req.method} ${req.url}`);
-    next();
+    requestContext.runWithContext({ method: req.method, path: req.url }, () => {
+        const store = requestContext.getContext();
+        res.on('finish', () => {
+            if (
+                res.statusCode >= 200 &&
+                res.statusCode < 300 &&
+                (req.method === 'POST' || req.method === 'PUT' || req.method === 'PATCH') &&
+                store &&
+                store.mutations.length > 0
+            ) {
+                const userId = (req.user && (req.user.id || req.user.userId)) || store.userId || 1;
+                approvalService.processAutoTriggerAfterCommit({
+                    mutations: store.mutations,
+                    userId,
+                    manualKeys: store.manualApprovalKeys
+                }).catch(err => console.error('[AUTO APPROVAL HOOK ERROR]', err.message));
+            }
+        });
+        next();
+    });
 });
 
 // Use express.json() with error handling for malformed JSON
