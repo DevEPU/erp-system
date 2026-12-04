@@ -539,6 +539,24 @@ export default function GeneralSettingsPage() {
             </div>
           )}
 
+          {/* Accounting / Jurnal Otomatis Link Card */}
+          <div className="mt-6 p-6 bg-indigo-50/70 rounded-2xl border border-indigo-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
+            <div>
+              <h3 className="text-sm font-black text-indigo-900">Integrasi Akuntansi & Jurnal Otomatis (COA Default)</h3>
+              <p className="text-xs text-indigo-700/80 mt-1">
+                Atur akun default (Kas, Bank, Piutang, Hutang, Persediaan, PPN Masukan/Keluaran, HPP, Penjualan) untuk Jurnal Otomatis di menu GL Template & Mapping.
+              </p>
+            </div>
+            <div className="flex gap-2 shrink-0">
+              <a href="/general-ledger/gl-template" className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-sm transition-all">
+                Atur Mapping COA
+              </a>
+              <a href="/reports/keuangan" className="px-4 py-2.5 bg-white border border-indigo-200 text-indigo-700 hover:bg-indigo-100 rounded-xl text-xs font-black transition-all">
+                Laporan Keuangan
+              </a>
+            </div>
+          </div>
+
           {/* Bottom Save Action Bar */}
           {!loading && (
             <div className="pt-6 border-t border-gray-100 flex flex-col md:flex-row md:items-center justify-between gap-4">

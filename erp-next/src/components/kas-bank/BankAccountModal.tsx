@@ -16,6 +16,8 @@ type BankAccount = {
     status: "Active" | "Inactive";
     currency_id: number | "";
     account_type: "Cash" | "Bank";
+    coa_id?: number | "" | null;
+    opening_balance?: number;
 };
 
 type BankAccountModalProps = {
@@ -41,16 +43,20 @@ export default function BankAccountModal({
         status: "Active",
         currency_id: "",
         account_type: "Bank",
+        coa_id: "",
+        opening_balance: 0,
     });
 
     const [currencies, setCurrencies] = useState<any[]>([]);
+    const [coas, setCoas] = useState<any[]>([]);
     const [loading, setLoading] = useState(false);
 
     useEffect(() => {
         if (isOpen) {
             fetchCurrencies();
+            api.express.get("/gl/accounts", { is_header: 0, active_only: 1 }).then(r => setCoas(r.data.data || [])).catch(() => {});
             if (accountToEdit) {
-                setFormData(accountToEdit);
+                setFormData({ ...accountToEdit, coa_id: accountToEdit.coa_id || "", opening_balance: accountToEdit.opening_balance || 0 });
             } else {
                 setFormData({
                     code: "",
@@ -62,6 +68,8 @@ export default function BankAccountModal({
                     status: "Active",
                     currency_id: "",
                     account_type: "Bank",
+                    coa_id: "",
+                    opening_balance: 0,
                 });
             }
         }
@@ -187,6 +195,28 @@ export default function BankAccountModal({
                                 <option value="Active">Aktif</option>
                                 <option value="Inactive">Non-Aktif</option>
                             </select>
+                        </div>
+                        <div className="space-y-1.5">
+                            <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">Akun GL / COA Terhubung</label>
+                            <select
+                                className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-100 focus:ring-2 focus:ring-emerald-500 font-bold text-sm transition-all"
+                                value={formData.coa_id || ""}
+                                onChange={(e) => setFormData({ ...formData, coa_id: e.target.value ? Number(e.target.value) : "" })}
+                            >
+                                <option value="">-- Otomatis (Default Kas/Bank COA) --</option>
+                                {coas.filter(c => c.type === "Asset").map(c => (
+                                    <option key={c.id} value={c.id}>{c.code} - {c.name}</option>
+                                ))}
+                            </select>
+                        </div>
+                        <div className="space-y-1.5">
+                            <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest pl-1">Saldo Awal Rekening (Rp)</label>
+                            <input
+                                type="number"
+                                className="w-full px-4 py-3 rounded-xl bg-gray-50 border border-gray-100 focus:ring-2 focus:ring-emerald-500 font-bold font-mono text-sm transition-all"
+                                value={formData.opening_balance ?? 0}
+                                onChange={(e) => setFormData({ ...formData, opening_balance: Number(e.target.value) })}
+                            />
                         </div>
                     </div>
 

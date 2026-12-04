@@ -33,7 +33,7 @@ export default function PenerimaanPiutangPage() {
 
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [selectedItem, setSelectedItem] = useState<PenerimaanPiutang | null>(null);
-  const [formData, setFormData] = useState<PenerimaanPiutang>({ customer_id: "", penagihan_reference: "", amount_received: 0, payment_method: "Transfer Bank", received_date: new Date().toISOString().split("T")[0], note: "", status: "Draft" });
+  const [formData, setFormData] = useState<PenerimaanPiutang>({ customer_id: "", penagihan_reference: "", amount_received: 0, payment_method: "Transfer Bank", received_date: new Date().toISOString().split("T")[0], note: "", status: "Approved" });
   const [customers, setCustomers] = useState<any[]>([]);
 
   const fetchData = async (p = 1) => {
@@ -83,7 +83,7 @@ export default function PenerimaanPiutangPage() {
           </div>
           <p className="text-gray-500 font-medium ml-1">Catat pembayaran (receipts) atas tagihan piutang pelanggan.</p>
         </div>
-        <button onClick={() => { setFormData({ customer_id: "", penagihan_reference: "", amount_received: 0, payment_method: "Transfer Bank", received_date: new Date().toISOString().split("T")[0], note: "", status: "Draft" }); setSelectedItem(null); setIsModalOpen(true); }}
+        <button onClick={() => { setFormData({ customer_id: "", penagihan_reference: "", amount_received: 0, payment_method: "Transfer Bank", received_date: new Date().toISOString().split("T")[0], note: "", status: "Approved" }); setSelectedItem(null); setIsModalOpen(true); }}
           className="flex items-center gap-3 bg-gray-900 hover:bg-emerald-600 text-white px-8 py-4 rounded-2xl font-black text-sm shadow-xl active:scale-95">
           <Plus size={20} strokeWidth={3} /><span>Tambah Baru</span>
         </button>

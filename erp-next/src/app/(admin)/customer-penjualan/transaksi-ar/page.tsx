@@ -42,7 +42,7 @@ export default function TransaksiArPage() {
     payment_method: "Transfer Bank",
     date: new Date().toISOString().split("T")[0],
     note: "",
-    status: "Draft"
+    status: "Approved"
   });
 
   const [customers, setCustomers] = useState<any[]>([]);
@@ -84,7 +84,7 @@ export default function TransaksiArPage() {
       payment_method: "Transfer Bank",
       date: new Date().toISOString().split("T")[0],
       note: "",
-      status: "Draft"
+      status: "Approved"
     });
     setSelectedItem(null);
     setIsModalOpen(true);

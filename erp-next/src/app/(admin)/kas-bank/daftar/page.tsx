@@ -116,7 +116,8 @@ export default function BankAccountsPage() {
             <thead className="bg-white">
               <tr className="border-b border-gray-100 text-left">
                 <th className="px-8 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest">Akun & Kode</th>
-                <th className="px-6 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest">Info Rekening</th>
+                <th className="px-6 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest">Info Rekening & COA</th>
+                <th className="px-6 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest text-right">Saldo (Live GL)</th>
                 <th className="px-6 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest text-center">Status</th>
                 <th className="px-6 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest text-center">Mata Uang</th>
                 <th className="px-8 py-5 text-[10px] font-black text-gray-400 uppercase tracking-widest text-right">Aksi</th>
@@ -145,12 +146,16 @@ export default function BankAccountsPage() {
                   <td className="px-6 py-6">
                     <div className="space-y-1">
                       <div className="font-bold text-gray-700 text-sm">{acc.account_number || '-'}</div>
+                      <div className="text-[11px] font-bold text-indigo-600">{acc.coa_code ? `COA ${acc.coa_code} - ${acc.coa_name}` : 'COA Default'}</div>
                       <div className="text-[10px] font-bold text-gray-400 flex items-center gap-2">
                         <span>{acc.phone || 'No Phone'}</span>
                         <span>•</span>
                         <span className="truncate max-w-[150px]">{acc.address || 'No Address'}</span>
                       </div>
                     </div>
+                  </td>
+                  <td className="px-6 py-6 text-right font-mono font-black text-emerald-700 text-sm">
+                    Rp {Number(acc.live_balance ?? acc.current_balance ?? 0).toLocaleString('id-ID')}
                   </td>
                   <td className="px-6 py-6 text-center">
                     <span className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black uppercase tracking-tight ${

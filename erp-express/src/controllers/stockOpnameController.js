@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const accountingService = require('../services/accountingService');
 
 // Utility for BigInt serialization
 const serialize = (data) => {
@@ -374,19 +375,22 @@ exports.adjustStockOpname = async (req, res) => {
         if (details.length === 0) throw new Error('Stock Opname has no details/items');
 
         // Apply physical count to warehouse_stocks directly (if warehouse_id is specified)
+        let netValueDelta = 0;
         for (const item of details) {
             const finalSupplierId = item.supplier_id || null;
+            let unitCost = 0;
 
             if (sto.warehouse_id) {
                 // Check if stock row exists for this warehouse & product & supplier
                 const [stockRows] = await connection.execute(
-                    `SELECT id, qty_stock FROM warehouse_stocks 
+                    `SELECT id, qty_stock, hpp FROM warehouse_stocks 
                      WHERE product_id = ? AND warehouse_id = ? 
                      AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))`,
                     [item.product_id, sto.warehouse_id, finalSupplierId, finalSupplierId]
                 );
 
                 if (stockRows.length > 0) {
+                    unitCost = Number(stockRows[0].hpp || 0);
                     await connection.execute(
                         `UPDATE warehouse_stocks SET qty_stock = ?, updated_at = NOW() WHERE id = ?`,
                         [item.qty_physical, stockRows[0].id]
@@ -400,18 +404,52 @@ exports.adjustStockOpname = async (req, res) => {
                 }
             }
 
+            if (unitCost === 0) {
+                const [pCost] = await connection.execute(`SELECT COALESCE(NULLIF(product_cost,0), product_price, 0) AS cost FROM products WHERE id = ? LIMIT 1`, [item.product_id]);
+                unitCost = Number(pCost[0]?.cost || 0);
+            }
+
             // Adjust global products.product_quantity using the calculated difference
             const difference = Number(item.qty_difference);
+            netValueDelta += difference * unitCost;
             await connection.execute(
                 `UPDATE products SET product_quantity = GREATEST(0, product_quantity + ?) WHERE id = ?`,
                 [difference, item.product_id]
             );
         }
 
+        // GL INTEGRATION: Posting selisih Stock Opname ke COA terkait
+        let journalId = null;
+        const absDelta = accountingService.round2(Math.abs(netValueDelta));
+        if (absDelta > 0) {
+            const invCoa = await accountingService.resolveCoaId(connection, null, 'persediaan_barang', '11200');
+            const opnameCoa = await accountingService.resolveCoaId(connection, sto.coa_id, 'selisih_stok', '51100');
+            const jLines = netValueDelta > 0
+                ? [
+                    { account_id: invCoa, debit: absDelta, credit: 0, description: `Selisih Lebih Stock Opname ${sto.reference}` },
+                    { account_id: opnameCoa, debit: 0, credit: absDelta, description: `Kredit Penyesuaian Stock Opname ${sto.reference}` }
+                ]
+                : [
+                    { account_id: opnameCoa, debit: absDelta, credit: 0, description: `Beban Selisih Kurang Stock Opname ${sto.reference}` },
+                    { account_id: invCoa, debit: 0, credit: absDelta, description: `Pengurangan Nilai Persediaan ${sto.reference}` }
+                ];
+            const posted = await accountingService.postJournal(connection, {
+                reference: `JV/${sto.reference}`,
+                date: sto.date || new Date(),
+                description: `Rekonsiliasi Stock Opname ${sto.reference}`,
+                sourceType: 'stock_opnames',
+                sourceId: id,
+                journalType: 'AUTO',
+                departmentId: sto.department_id || null,
+                lines: jLines
+            });
+            journalId = posted?.journalId || null;
+        }
+
         // Mark STO as Adjusted
         await connection.execute(
-            `UPDATE stock_opnames SET status = 'Adjusted', updated_at = NOW() WHERE id = ?`,
-            [id]
+            `UPDATE stock_opnames SET status = 'Adjusted', journal_id = ?, updated_at = NOW() WHERE id = ?`,
+            [journalId, id]
         );
 
         await connection.commit();

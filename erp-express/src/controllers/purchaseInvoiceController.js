@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const accountingService = require('../services/accountingService');
 
 // Utility function for BigInt serialization and Date formatting
 const serialize = (data) => {
@@ -162,44 +163,38 @@ exports.createPurchaseInvoice = async (req, res) => {
             }
         }
 
-        // GL INTEGRATION: Posting Journal Entry
-        // 1. Create Header
-        const [journalHeader] = await connection.execute(
-            'INSERT INTO journal_entries (reference, date, description, source_type, source_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-            [`JV/${reference}`, date || new Date(), `Purchase Invoice ${reference}`, 'purchase_invoices', invoiceId]
-        );
-        const journalId = journalHeader.insertId;
+        // GL INTEGRATION: Posting Balanced Journal Entry via accountingService
+        const netSubtotal = Math.max(0, accountingService.round2(Number(total_amount || 0) - Number(tax_amount || 0)));
+        const taxAmt = accountingService.round2(tax_amount || 0);
+        const totalAmt = accountingService.round2(total_amount || 0);
 
-        // 2. Identify Accounts (Defaulting to some fallbacks for demo purposes)
-        let apAccountId = await getAccountByName(connection, 'Hutang Dagang'); // AP
-        let expenseAccountId = await getAccountByName(connection, 'Persediaan') || await getAccountByName(connection, 'Beban Pembelian'); // Inventory or Expense
+        const invAccountId = await accountingService.resolveCoaId(connection, null, 'persediaan_barang', '11200');
+        const ppnAccountId = await accountingService.resolveCoaId(connection, null, 'ppn_masukan', '11500');
+        const apAccountId = await accountingService.resolveCoaId(connection, null, 'hutang_dagang', '21100');
 
-        // FALLBACKS if COA is empty (Seeding if missing during testing)
-        if (!apAccountId || !expenseAccountId) {
-            // Check if COA is empty
-            const [totalCoa] = await connection.execute('SELECT COUNT(*) as count FROM chart_of_accounts');
-            if (totalCoa[0].count === 0) {
-                 await connection.execute('INSERT INTO chart_of_accounts (code, name, type, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())', ['21100', 'Hutang Dagang', 'Liability', 1]);
-                 await connection.execute('INSERT INTO chart_of_accounts (code, name, type, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())', ['11200', 'Persediaan Barang', 'Asset', 1]);
-                 apAccountId = await getAccountByName(connection, 'Hutang Dagang');
-                 expenseAccountId = await getAccountByName(connection, 'Persediaan');
-            }
+        const jLines = [
+            { account_id: invAccountId, debit: netSubtotal, credit: 0, description: `Purchase Invoice ${reference} - Persediaan/DPP` }
+        ];
+        if (taxAmt > 0) {
+            jLines.push({ account_id: ppnAccountId, debit: taxAmt, credit: 0, description: `Purchase Invoice ${reference} - PPN Masukan` });
         }
+        jLines.push({ account_id: apAccountId, debit: 0, credit: totalAmt, description: `Purchase Invoice ${reference} - Hutang Dagang` });
 
-        // 3. Create Lines
-        // DEBIT: Expense/Inventory
-        await connection.execute(
-            'INSERT INTO journal_entry_lines (journal_id, account_id, debit, credit, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-            [journalId, expenseAccountId || 1, total_amount, 0, `Purchase Invoice ${reference} - Items`]
-        );
-        // CREDIT: Accounts Payable
-        await connection.execute(
-            'INSERT INTO journal_entry_lines (journal_id, account_id, debit, credit, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-            [journalId, apAccountId || 1, 0, total_amount, `Purchase Invoice ${reference} - AP`]
-        );
+        const posted = await accountingService.postJournal(connection, {
+            reference: `JV/${reference}`,
+            date: date || new Date(),
+            description: `Purchase Invoice ${reference}`,
+            sourceType: 'purchase_invoices',
+            sourceId: invoiceId,
+            journalType: 'AUTO',
+            departmentId: department_id || null,
+            createdBy: userId,
+            lines: jLines
+        });
+        await connection.execute('UPDATE purchase_invoices SET journal_id = ? WHERE id = ?', [posted?.journalId || null, invoiceId]);
 
         await connection.commit();
-        return res.status(201).json({ success: true, message: 'Invoice and Journal Entry created', id: invoiceId, reference });
+        return res.status(201).json({ success: true, message: 'Invoice and Journal Entry created', id: invoiceId, reference, journal: posted });
     } catch (error) {
         await connection.rollback();
         res.status(500).json({ message: error.message });
@@ -214,8 +209,8 @@ exports.deletePurchaseInvoice = async (req, res) => {
         await connection.beginTransaction();
         const { id } = req.params;
 
-        // Delete Journal Entries first
-        await connection.execute('DELETE FROM journal_entries WHERE source_type = "purchase_invoices" AND source_id = ?', [id]);
+        // Delete Journal Entries first via accountingService
+        await accountingService.deleteJournalBySource(connection, 'purchase_invoices', id);
         
         await connection.execute('DELETE FROM purchase_invoices WHERE id = ?', [id]);
         

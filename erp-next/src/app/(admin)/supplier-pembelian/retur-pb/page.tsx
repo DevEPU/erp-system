@@ -7,6 +7,7 @@ import PrintButton from "@/components/ui/PrintButton";
 
 interface ReturnItem {
   id: number;
+  product_id?: number | null;
   warehouse: string;
   product_code: string;
   product_name: string;
@@ -14,6 +15,7 @@ interface ReturnItem {
   product_unit: string;
   qty_retur: number;
   qty_terima: number;
+  price?: number;
 }
 
 export default function ReturPBPage() {
@@ -79,6 +81,7 @@ export default function ReturPBPage() {
       const detail = res.data.data;
       const detailItems: ReturnItem[] = (detail.details || []).map((d: any, idx: number) => ({
         id: idx + 1,
+        product_id: d.product_id || null,
         warehouse: "RM",
         product_code: d.product_code || "",
         product_name: d.product_name || "",
@@ -86,6 +89,7 @@ export default function ReturPBPage() {
         product_unit: d.product_unit || "PCS",
         qty_retur: 0,
         qty_terima: d.qty_received || 0,
+        price: d.unit_price || d.price || 0
       }));
       setItems(detailItems);
     } catch {
@@ -123,10 +127,28 @@ export default function ReturPBPage() {
     if (!hasRetur) { showNotif("error", "Minimal satu item harus memiliki Qty Retur > 0."); return; }
     setSubmitting(true);
     try {
-      // TODO: post to backend retur endpoint
-      showNotif("success", "Retur PB berhasil disimpan.");
+      const returnedItems = items.filter((i: any) => i.qty_retur > 0).map((i: any) => ({
+        product_id: i.product_id || null,
+        product_name: i.product_name,
+        product_code: i.product_code,
+        quantity: i.qty_retur,
+        qty_returned: i.qty_retur,
+        price: Number(i.price || 0)
+      }));
+      await api.express.post("/purchase-returns", {
+        date: tglPengembalian,
+        supplier_id: selectedBpb.supplier_id,
+        supplier_name: supplier,
+        gr_id: selectedBpb.id,
+        po_id: selectedBpb.po_id || null,
+        warehouse_id: 1,
+        return_type: "RETUR_PB",
+        note: keterangan || `Retur PB dari ${noBpb}`,
+        items: returnedItems
+      });
+      showNotif("success", "Retur PB, pengurangan stok & Jurnal Otomatis berhasil disimpan.");
     } catch (e: any) {
-      showNotif("error", e.message || "Gagal menyimpan Retur PB");
+      showNotif("error", e.response?.data?.message || e.message || "Gagal menyimpan Retur PB");
     } finally {
       setSubmitting(false);
     }

@@ -111,50 +111,31 @@ export default function BiayaImporPage() {
     setShowForm(true);
   };
 
-  const handleSave = () => {
+  const handleSave = async () => {
     setActionLoading(true);
-    setTimeout(() => {
-      const calculatedTotal = payables.reduce((a, r) => a + r.nominal_idr, 0);
-      if (editingId) {
-        setTransactions(prev => prev.map(tx => tx.id === editingId ? {
-          ...tx,
-          no_transaksi: noTransaksi,
-          departemen,
-          no_faktur_supplier: noFakturSupplier,
-          date: tglTrn,
-          total_amount: calculatedTotal,
-          jurnal,
-          syarat_bayar: syaratBayar,
-          tgl_jatuh_tempo: tglJatuhTempo,
-          emi_faktur: emiFakturPembelian,
-          keterangan,
-          payables,
-          banks
-        } : tx));
-        showSuccess("Sukses!", "Transaksi Biaya Impor berhasil diperbarui.");
-      } else {
-        const newTx: BiayaImporTransaction = {
-          id: Date.now(),
-          no_transaksi: noTransaksi,
-          departemen,
-          no_faktur_supplier: noFakturSupplier,
-          date: tglTrn,
-          total_amount: calculatedTotal,
-          status: "Pending",
-          jurnal,
-          syarat_bayar: syaratBayar,
-          tgl_jatuh_tempo: tglJatuhTempo,
-          emi_faktur: emiFakturPembelian,
-          keterangan,
-          payables,
-          banks
-        };
-        setTransactions(prev => [newTx, ...prev]);
-        showSuccess("Sukses!", "Transaksi Biaya Impor baru berhasil ditambahkan.");
-      }
-      setActionLoading(false);
+    try {
+      const payload = {
+        no_transaksi: noTransaksi,
+        departemen,
+        no_faktur_supplier: noFakturSupplier,
+        date: tglTrn ? String(tglTrn).slice(0, 10) : new Date().toISOString().slice(0, 10),
+        jurnal,
+        syarat_bayar: syaratBayar,
+        tgl_jatuh_tempo: tglJatuhTempo ? String(tglJatuhTempo).slice(0, 10) : null,
+        emi_faktur: emiFakturPembelian,
+        keterangan,
+        payables,
+        banks
+      };
+      await api.express.post("/import-expenses", payload);
+      showSuccess("Sukses!", "Transaksi Biaya Impor & Jurnal Otomatis berhasil disimpan ke database.");
       setShowForm(false);
-    }, 800);
+      fetchData(1);
+    } catch (err: any) {
+      showError("Gagal!", err.response?.data?.message || err.message);
+    } finally {
+      setActionLoading(false);
+    }
   };
 
   const handleDelete = (id: number, e: React.MouseEvent) => {
@@ -162,9 +143,14 @@ export default function BiayaImporPage() {
     showConfirm(
       "Hapus Transaksi?",
       "Apakah Anda yakin ingin menghapus transaksi biaya impor ini?",
-      () => {
-        setTransactions(prev => prev.filter(tx => tx.id !== id));
-        showSuccess("Dihapus!", "Transaksi telah berhasil dihapus.");
+      async () => {
+        try {
+          await api.express.delete(`/import-expenses/${id}`);
+          showSuccess("Dihapus!", "Transaksi & jurnal terkait telah berhasil dihapus.");
+          fetchData(page);
+        } catch (err: any) {
+          showError("Gagal!", err.response?.data?.message || err.message);
+        }
       }
     );
   };
@@ -173,51 +159,11 @@ export default function BiayaImporPage() {
     setLoading(true);
     try {
       const res = await api.express.get("/import-expenses", { page: p, search: searchTerm });
-      setTransactions(res.data.data || res.data || []);
+      setTransactions(res.data.data || []);
       setPage(res.data.current_page || 1);
       setTotalPages(res.data.last_page || 1);
     } catch {
-      // Mock data for beautiful presentation if api fails
-      setTransactions([
-        {
-          id: 1,
-          no_transaksi: "BI-26/05/0002",
-          departemen: "Accountant",
-          no_faktur_supplier: "INV/HRGA-EPU/26/05/0001",
-          date: "2026-05-20",
-          total_amount: 154900,
-          status: "Pending",
-          jurnal: "JURNAL IMPORT",
-          syarat_bayar: "",
-          tgl_jatuh_tempo: "2026-06-20",
-          emi_faktur: "",
-          keterangan: "Biaya logistik pengapalan impor suku cadang.",
-          payables: [
-            { id: 1, supplier: "Toko Sembako", keterangan: "Biaya logistik", mata_uang: "IDR", kurs: 1, biaya_lain: 0, biaya_import: 154900, ppn: "11%", pph: "2%", nominal_idr: 154900 }
-          ],
-          banks: []
-        },
-        {
-          id: 2,
-          no_transaksi: "BI-26/05/0001",
-          departemen: "Accountant",
-          no_faktur_supplier: "INV/PPIC-EPU/26/05/0002",
-          date: "2026-05-19",
-          total_amount: 20500,
-          status: "Approved",
-          jurnal: "JURNAL IMPORT",
-          syarat_bayar: "",
-          tgl_jatuh_tempo: "2026-06-19",
-          emi_faktur: "",
-          keterangan: "Biaya penanganan kepabeanan.",
-          payables: [
-            { id: 1, supplier: "Toko Sembako", keterangan: "Biaya kepabeanan", mata_uang: "IDR", kurs: 1, biaya_lain: 0, biaya_import: 20500, ppn: "11%", pph: "0%", nominal_idr: 20500 }
-          ],
-          banks: []
-        }
-      ]);
-      setPage(1);
-      setTotalPages(1);
+      setTransactions([]);
     } finally {
       setLoading(false);
     }

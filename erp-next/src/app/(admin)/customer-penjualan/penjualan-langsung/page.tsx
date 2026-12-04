@@ -44,7 +44,7 @@ export default function PenjualanLangsungPage() {
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const [selectedInvoice, setSelectedInvoice] = useState<PenjualanLangsung | null>(null);
   const [formData, setFormData] = useState<PenjualanLangsung>({
-    customer_id: "", date: new Date().toISOString().split("T")[0], note: "", status: "Draft", details: []
+    customer_id: "", date: new Date().toISOString().split("T")[0], note: "", status: "Approved", details: []
   });
 
   const [customers, setCustomers] = useState<any[]>([]);
@@ -115,7 +115,7 @@ export default function PenjualanLangsungPage() {
           </div>
           <p className="text-gray-500 font-medium ml-1">Catat transaksi penjualan langsung tanpa melalui dokumen Order Sheet atau Surat Jalan.</p>
         </div>
-        <button onClick={() => { setFormData({ customer_id: "", date: new Date().toISOString().split("T")[0], note: "", status: "Draft", details: [] }); setSelectedInvoice(null); setIsModalOpen(true); }}
+        <button onClick={() => { setFormData({ customer_id: "", date: new Date().toISOString().split("T")[0], note: "", status: "Approved", details: [] }); setSelectedInvoice(null); setIsModalOpen(true); }}
           className="flex items-center gap-3 bg-gray-900 hover:bg-violet-600 text-white px-8 py-4 rounded-2xl font-black text-sm transition-all shadow-xl active:scale-95">
           <Plus size={20} strokeWidth={3} /><span>Tambah Baru</span>
         </button>

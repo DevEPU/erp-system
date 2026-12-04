@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const accountingService = require('../services/accountingService');
 
 const serialize = (data) => {
     if (!data) return data;
@@ -185,38 +186,39 @@ exports.createPayment = async (req, res) => {
             }
         }
 
-        // GL INTEGRATION (Simplified)
-        // Debit: Account Payable (21100), Credit: Bank/Cash
-        const [journalHeader] = await connection.execute(
-            'INSERT INTO journal_entries (reference, date, description, source_type, source_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-            [`JV/${reference}`, date || new Date(), `AP Settlement ${reference}`, 'ap_payments', paymentId]
-        );
-        const journalId = journalHeader.insertId;
-
-        // Fetch AP Account ID
-        const [apAccounts] = await connection.execute('SELECT id FROM chart_of_accounts WHERE name LIKE ? LIMIT 1', ['%Hutang Dagang%']);
-        const apAccountId = apAccounts.length > 0 ? apAccounts[0].id : null;
-
-        // Line Debit AP
-        if (apAccountId) {
-            await connection.execute(
-                'INSERT INTO journal_entry_lines (journal_id, account_id, debit, credit, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-                [journalId, apAccountId, total_amount, 0, `AP Settlement ${reference} - Debit AP`]
-            );
-        }
-
-        // Line Credit Bank(s)
+        // GL INTEGRATION: Balanced AP Settlement & Bank Sync
+        const apAccountId = await accountingService.resolveCoaId(connection, null, 'hutang_dagang', '21100');
+        const totalPaidAmt = accountingService.round2(total_amount);
+        const jLines = [
+            { account_id: apAccountId, debit: totalPaidAmt, credit: 0, description: `AP Settlement ${reference} - Pelunasan Hutang Dagang` }
+        ];
         if (banks && banks.length > 0) {
             for (const b of banks) {
-                await connection.execute(
-                    'INSERT INTO journal_entry_lines (journal_id, account_id, debit, credit, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-                    [journalId, b.account_id, 0, b.amount * (b.rate || 1), `AP Settlement ${reference} - ${b.bank_name}`]
-                );
+                const lineAmt = accountingService.round2(Number(b.amount || 0) * Number(b.rate || 1));
+                if (lineAmt <= 0) continue;
+                const bankCoa = await accountingService.resolveCoaId(connection, b.account_id, 'bank_default', '11110');
+                jLines.push({ account_id: bankCoa, debit: 0, credit: lineAmt, description: `AP Settlement ${reference} - ${b.bank_name || 'Kas/Bank'}` });
             }
+        } else if (totalPaidAmt > 0) {
+            const fallbackBankCoa = await accountingService.resolveCoaId(connection, null, 'bank_default', '11110');
+            jLines.push({ account_id: fallbackBankCoa, debit: 0, credit: totalPaidAmt, description: `AP Settlement ${reference} - Bank/Kas` });
         }
 
+        const posted = await accountingService.postJournal(connection, {
+            reference: `JV/${reference}`,
+            date: date || new Date(),
+            description: `Pelunasan Hutang ${reference}`,
+            sourceType: 'ap_payments',
+            sourceId: paymentId,
+            journalType: 'AUTO',
+            departmentId: department_id || null,
+            createdBy: userId,
+            lines: jLines
+        });
+        await connection.execute('UPDATE ap_payments SET journal_id = ? WHERE id = ?', [posted?.journalId || null, paymentId]);
+
         await connection.commit();
-        return res.status(201).json({ success: true, message: 'Payment recorded successfully', reference });
+        return res.status(201).json({ success: true, message: 'Payment recorded successfully', reference, journal: posted });
     } catch (error) {
         await connection.rollback();
         console.error(error);

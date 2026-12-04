@@ -1,140 +1,146 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Plus, Search, Building, Edit2, Trash2, CheckCircle2, XCircle } from "lucide-react";
-import TablePagination from "@/components/ui/TablePagination";
+import { Plus, Building, Edit2, Trash2, X } from "lucide-react";
+import api from "@/lib/api";
 import StatCard from "@/components/ui/StatCard";
 import FilterBar from "@/components/ui/FilterBar";
 import StatusModal from "@/components/ui/StatusModal";
 import { useStatusModal } from "@/hooks/useStatusModal";
 
-type Departemen = {
-  id: number;
-  kode_dept: string;
-  nama_dept: string;
-  pic: string;
-  is_active: boolean;
-};
-
 export default function DepartemenPage() {
-  const [data, setData] = useState<Departemen[]>([]);
+  const [data, setData] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-
-  const { isOpen, type, title, message, onConfirm, showSuccess, showError, showConfirm, closeModal, isLoading: isActionLoading, setIsLoading: setActionLoading } = useStatusModal();
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editing, setEditing] = useState<any>(null);
+  const [formData, setFormData] = useState({ department_code: "", department_name: "" });
+  const { isOpen, type, title, message, onConfirm, showSuccess, showError, showConfirm, closeModal, isLoading, setIsLoading } = useStatusModal();
 
   const fetchData = async () => {
     setLoading(true);
-    setTimeout(() => {
-      setData([
-        { id: 1, kode_dept: "DEP-ACC", nama_dept: "Accountant", pic: "Andi Wijaya", is_active: true },
-        { id: 2, kode_dept: "DEP-HRD", nama_dept: "Human Resource", pic: "Budi Santoso", is_active: true },
-        { id: 3, kode_dept: "DEP-PPIC", nama_dept: "Production Planning", pic: "Citra Lestari", is_active: true },
-        { id: 4, kode_dept: "DEP-IT", nama_dept: "Information Technology", pic: "Dedi Setiadi", is_active: true },
-        { id: 5, kode_dept: "DEP-MKT", nama_dept: "Marketing & Sales", pic: "Elisa Putri", is_active: true },
-      ]);
-      setPage(1);
-      setTotalPages(1);
+    try {
+      const res = await api.express.get("/departments");
+      setData(res.data.data || []);
+    } catch {
+      setData([]);
+    } finally {
       setLoading(false);
-    }, 500);
+    }
   };
 
-  useEffect(() => {
-    fetchData();
-  }, [search]);
+  useEffect(() => { fetchData(); }, []);
 
-  const handleDelete = (id: number) => {
-    showConfirm("Hapus Departemen?", "Apakah Anda yakin ingin menghapus departemen ini?", () => {
-      setActionLoading(true);
-      setTimeout(() => {
-        setData(prev => prev.filter(item => item.id !== id));
-        showSuccess("Berhasil!", "Departemen berhasil dihapus.");
-        setActionLoading(false);
-      }, 500);
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsLoading(true);
+    try {
+      if (editing) await api.express.put(`/departments/${editing.id}`, formData);
+      else await api.express.post("/departments", formData);
+      showSuccess("Berhasil", "Data departemen berhasil disimpan.");
+      setIsModalOpen(false);
+      fetchData();
+    } catch (err: any) {
+      showError("Gagal", err.response?.data?.message || err.message);
+    } finally {
+      setIsLoading(false);
+    }
+  };
+
+  const handleDelete = (item: any) => {
+    showConfirm("Hapus Departemen?", `Hapus departemen "${item.department_name}"?`, async () => {
+      setIsLoading(true);
+      try {
+        await api.express.delete(`/departments/${item.id}`);
+        showSuccess("Berhasil", "Departemen berhasil dihapus.");
+        fetchData();
+      } catch (err: any) {
+        showError("Gagal", err.response?.data?.message || err.message);
+      } finally {
+        setIsLoading(false);
+      }
     });
   };
 
-  return (
-    <div className="p-6 min-h-[85vh] animate-in fade-in duration-500">
-      <StatusModal isOpen={isOpen} type={type} title={title} message={message} onConfirm={onConfirm} onClose={closeModal} isLoading={isActionLoading} />
+  const filtered = data.filter(d =>
+    (d.department_code || "").toLowerCase().includes(search.toLowerCase()) ||
+    (d.department_name || "").toLowerCase().includes(search.toLowerCase())
+  );
 
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 mb-10">
-        <div className="space-y-2">
-          <div className="flex items-center gap-3">
-            <div className="p-3 bg-indigo-600 rounded-2xl shadow-lg shadow-indigo-200">
-              <Building className="text-white" size={28} />
-            </div>
-            <h1 className="text-4xl font-black tracking-tight text-gray-900">
-              Data <span className="text-indigo-600">Departemen</span>
-            </h1>
+  return (
+    <div className="p-6 min-h-[85vh]">
+      <StatusModal isOpen={isOpen} type={type} title={title} message={message} onConfirm={onConfirm} onClose={closeModal} isLoading={isLoading} />
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 mb-8">
+        <div className="flex items-center gap-3">
+          <div className="p-3 bg-indigo-600 rounded-2xl shadow-lg shadow-indigo-200"><Building className="text-white" size={28} /></div>
+          <div>
+            <h1 className="text-3xl font-black text-gray-900">Data <span className="text-indigo-600">Departemen</span></h1>
+            <p className="text-gray-500 text-sm">Departemen perusahaan untuk alokasi jurnal biaya & anggaran.</p>
           </div>
-          <p className="text-gray-500 font-medium ml-1">Kelola departemen perusahaan untuk alokasi anggaran dan beban biaya.</p>
         </div>
-        <button
-          onClick={() => showSuccess("Info", "Fitur tambah departemen akan segera tersedia.")}
-          className="flex items-center gap-3 bg-gray-900 hover:bg-indigo-600 text-white px-8 py-4 rounded-2xl font-black text-sm transition-all shadow-xl hover:shadow-indigo-200 active:scale-95"
-        >
-          <Plus size={20} strokeWidth={3} />
-          <span>Tambah Departemen</span>
+        <button onClick={() => { setEditing(null); setFormData({ department_code: "", department_name: "" }); setIsModalOpen(true); }}
+          className="flex items-center gap-2 bg-gray-900 hover:bg-indigo-600 text-white px-6 py-3.5 rounded-2xl font-black text-sm shadow-lg">
+          <Plus size={18} /> Tambah Departemen
         </button>
       </div>
 
-      <div className="flex flex-nowrap overflow-x-auto gap-4 pb-4 mb-6 hide-scrollbar">
+      <div className="flex gap-4 mb-6">
         <StatCard icon={<Building size={20} />} iconBgColor="bg-indigo-50" iconColor="text-indigo-600" label="TOTAL DEPARTEMEN" value={data.length} />
-        <StatCard icon={<CheckCircle2 size={20} />} iconBgColor="bg-emerald-50" iconColor="text-emerald-600" label="AKTIF" value={data.filter(d => d.is_active).length} />
-        <StatCard icon={<XCircle size={20} />} iconBgColor="bg-red-50" iconColor="text-red-600" label="TIDAK AKTIF" value={data.filter(d => !d.is_active).length} />
       </div>
+      <div className="mb-6"><FilterBar searchPlaceholder="Cari kode atau nama departemen..." searchValue={search} onSearchChange={setSearch} /></div>
 
-      <div className="mb-8">
-        <FilterBar searchPlaceholder="Cari berdasarkan kode atau nama departemen..." searchValue={search} onSearchChange={setSearch} />
-      </div>
-
-      <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden min-h-[400px] flex flex-col">
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-gray-200">
-            <thead className="bg-white">
-              <tr className="border-b border-gray-100 text-left">
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Kode Dept</th>
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Nama Departemen</th>
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Penanggung Jawab (PIC)</th>
-                <th className="px-6 py-4 text-center text-[10px] font-black text-gray-400 uppercase tracking-widest">Status</th>
-                <th className="px-6 py-4 text-center text-[10px] font-black text-gray-400 uppercase tracking-widest">Aksi</th>
+      <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden">
+        <table className="min-w-full divide-y divide-gray-200">
+          <thead className="bg-gray-50">
+            <tr>
+              <th className="px-6 py-3.5 text-left text-[10px] font-black text-gray-400 uppercase tracking-widest">No</th>
+              <th className="px-6 py-3.5 text-left text-[10px] font-black text-gray-400 uppercase tracking-widest">Kode Dept</th>
+              <th className="px-6 py-3.5 text-left text-[10px] font-black text-gray-400 uppercase tracking-widest">Nama Departemen</th>
+              <th className="px-6 py-3.5 text-center text-[10px] font-black text-gray-400 uppercase tracking-widest">Aksi</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-gray-100">
+            {loading ? (
+              <tr><td colSpan={4} className="text-center py-10 text-gray-400">Memuat data...</td></tr>
+            ) : filtered.map((item, idx) => (
+              <tr key={item.id} className="hover:bg-gray-50">
+                <td className="px-6 py-4 text-sm text-gray-400 font-mono">{idx + 1}</td>
+                <td className="px-6 py-4 text-sm font-mono font-bold text-indigo-600">{item.department_code}</td>
+                <td className="px-6 py-4 font-bold text-gray-900">{item.department_name}</td>
+                <td className="px-6 py-4 text-center">
+                  <button onClick={() => { setEditing(item); setFormData({ department_code: item.department_code, department_name: item.department_name }); setIsModalOpen(true); }} className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg mr-1"><Edit2 size={15} /></button>
+                  <button onClick={() => handleDelete(item)} className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg"><Trash2 size={15} /></button>
+                </td>
               </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-50">
-              {loading ? (
-                <tr><td colSpan={5} className="text-center py-12 text-gray-400 font-medium">Memuat data...</td></tr>
-              ) : data.length > 0 ? (
-                data.filter(x => x.nama_dept.toLowerCase().includes(search.toLowerCase()) || x.kode_dept.includes(search)).map((item) => (
-                  <tr key={item.id} className="hover:bg-gray-50/80 transition-colors">
-                    <td className="px-6 py-4 font-mono font-bold text-gray-800">{item.kode_dept}</td>
-                    <td className="px-6 py-4">
-                      <div className="font-semibold text-gray-900">{item.nama_dept}</div>
-                    </td>
-                    <td className="px-6 py-4 text-sm text-gray-600">{item.pic}</td>
-                    <td className="px-6 py-4 text-center">
-                      {item.is_active
-                        ? <span className="px-2 py-1 rounded-lg bg-emerald-100 text-emerald-700 text-[10px] font-bold uppercase tracking-wider">Aktif</span>
-                        : <span className="px-2 py-1 rounded-lg bg-gray-100 text-gray-600 text-[10px] font-bold uppercase tracking-wider">Nonaktif</span>}
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <div className="flex items-center justify-center gap-2">
-                        <button className="p-1.5 text-blue-500 hover:text-blue-700 rounded-lg hover:bg-blue-50 transition-colors"><Edit2 size={16} /></button>
-                        <button onClick={() => handleDelete(item.id)} className="p-1.5 text-red-500 hover:text-red-700 rounded-lg hover:bg-red-50 transition-colors"><Trash2 size={16} /></button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              ) : (
-                <tr><td colSpan={5} className="text-center py-16 text-gray-400 font-medium">Belum ada data departemen.</td></tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={page} totalPages={totalPages} totalItems={data.length} onPageChange={fetchData} />
+            ))}
+          </tbody>
+        </table>
       </div>
+
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="bg-white rounded-3xl w-full max-w-md overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 border-b flex justify-between items-center bg-gray-50">
+              <h3 className="font-black text-lg">{editing ? "Edit Departemen" : "Tambah Departemen"}</h3>
+              <button onClick={() => setIsModalOpen(false)}><X size={18} /></button>
+            </div>
+            <form onSubmit={handleSave} className="p-6 space-y-4">
+              <div>
+                <label className="text-xs font-bold uppercase text-gray-500">Kode Departemen *</label>
+                <input required value={formData.department_code} onChange={e => setFormData({ ...formData, department_code: e.target.value })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" placeholder="FIN" />
+              </div>
+              <div>
+                <label className="text-xs font-bold uppercase text-gray-500">Nama Departemen *</label>
+                <input required value={formData.department_name} onChange={e => setFormData({ ...formData, department_name: e.target.value })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" placeholder="Finance & Accounting" />
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t">
+                <button type="button" onClick={() => setIsModalOpen(false)} className="px-4 py-2 border rounded-xl text-sm font-bold">Batal</button>
+                <button type="submit" className="px-5 py-2 bg-indigo-600 text-white rounded-xl text-sm font-bold">Simpan</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

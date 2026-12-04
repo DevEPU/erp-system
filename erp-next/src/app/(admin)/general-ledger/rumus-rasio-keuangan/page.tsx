@@ -1,142 +1,142 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { Plus, Search, Calculator, Edit2, Trash2, CheckCircle2, XCircle } from "lucide-react";
-import TablePagination from "@/components/ui/TablePagination";
-import StatCard from "@/components/ui/StatCard";
-import FilterBar from "@/components/ui/FilterBar";
+import { Plus, Calculator, Edit2, Trash2, X, TrendingUp } from "lucide-react";
+import api from "@/lib/api";
 import StatusModal from "@/components/ui/StatusModal";
 import { useStatusModal } from "@/hooks/useStatusModal";
 
-type RumusRasio = {
-  id: number;
-  nama_rasio: string;
-  jenis_rasio: string;
-  formula: string;
-  deskripsi: string;
-  is_active: boolean;
-};
+const METRIC_OPTIONS = [
+  { value: "NET_REVENUE", label: "Penjualan Bersih (Revenue)" },
+  { value: "GROSS_PROFIT", label: "Laba Kotor (Gross Profit)" },
+  { value: "NET_INCOME", label: "Laba Bersih (Net Income)" },
+  { value: "OPERATING_EXPENSE", label: "Total Beban Operasional" },
+  { value: "COGS", label: "Harga Pokok Penjualan (COGS)" },
+  { value: "CURRENT_ASSETS", label: "Aset Lancar (11xxx)" },
+  { value: "TOTAL_ASSETS", label: "Total Aset" },
+  { value: "CURRENT_LIABILITIES", label: "Kewajiban Lancar (21xxx)" },
+  { value: "TOTAL_LIABILITIES", label: "Total Kewajiban" },
+  { value: "TOTAL_EQUITY", label: "Total Ekuitas" }
+];
 
 export default function RumusRasioKeuanganPage() {
-  const [data, setData] = useState<RumusRasio[]>([]);
+  const [ratios, setRatios] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState("");
-  const [page, setPage] = useState(1);
-  const [totalPages, setTotalPages] = useState(1);
-
-  const { isOpen, type, title, message, onConfirm, showSuccess, showError, showConfirm, closeModal, isLoading: isActionLoading, setIsLoading: setActionLoading } = useStatusModal();
+  const [isModalOpen, setIsModalOpen] = useState(false);
+  const [editing, setEditing] = useState<any>(null);
+  const [formData, setFormData] = useState({ code: "", name: "", category: "Profitabilitas", formula_description: "", numerator_type: "NET_INCOME", denominator_type: "NET_REVENUE", multiplier: 100, target_value: 10, unit: "%", is_active: 1 });
+  const { isOpen, type, title, message, onConfirm, showSuccess, showError, showConfirm, closeModal, isLoading, setIsLoading } = useStatusModal();
 
   const fetchData = async () => {
     setLoading(true);
-    setTimeout(() => {
-      setData([
-        { id: 1, nama_rasio: "Current Ratio", jenis_rasio: "Likuiditas", formula: "(Total Aset Lancar / Total Kewajiban Lancar) * 100", deskripsi: "Mengukur kemampuan perusahaan membayar kewajiban jangka pendek.", is_active: true },
-        { id: 2, nama_rasio: "Quick Ratio", jenis_rasio: "Likuiditas", formula: "((Total Aset Lancar - Persediaan) / Total Kewajiban Lancar) * 100", deskripsi: "Mengukur kemampuan bayar kewajiban jangka pendek tanpa menjual persediaan.", is_active: true },
-        { id: 3, nama_rasio: "Net Profit Margin", jenis_rasio: "Profitabilitas", formula: "(Laba Bersih / Pendapatan Penjualan) * 100", deskripsi: "Mengukur persentase laba bersih dari total penjualan.", is_active: true },
-        { id: 4, nama_rasio: "Debt to Equity Ratio", jenis_rasio: "Solvabilitas", formula: "(Total Utang / Total Ekuitas) * 100", deskripsi: "Mengukur proporsi utang terhadap ekuitas perusahaan.", is_active: true },
-      ]);
-      setPage(1);
-      setTotalPages(1);
-      setLoading(false);
-    }, 500);
+    try {
+      const res = await api.express.get("/gl/ratios");
+      setRatios(res.data.data || []);
+    } catch { setRatios([]); }
+    finally { setLoading(false); }
   };
 
-  useEffect(() => {
-    fetchData();
-  }, [search]);
+  useEffect(() => { fetchData(); }, []);
 
-  const handleDelete = (id: number) => {
-    showConfirm("Hapus Rumus Rasio?", "Apakah Anda yakin ingin menghapus rumus rasio ini?", () => {
-      setActionLoading(true);
-      setTimeout(() => {
-        setData(prev => prev.filter(item => item.id !== id));
-        showSuccess("Berhasil!", "Rumus Rasio berhasil dihapus.");
-        setActionLoading(false);
-      }, 500);
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setIsLoading(true);
+    try {
+      if (editing) await api.express.put(`/gl/ratios/${editing.id}`, formData);
+      else await api.express.post("/gl/ratios", formData);
+      showSuccess("Berhasil", "Rumus rasio keuangan berhasil disimpan.");
+      setIsModalOpen(false); fetchData();
+    } catch (err: any) { showError("Gagal", err.response?.data?.message || err.message); }
+    finally { setIsLoading(false); }
+  };
+
+  const handleDelete = (item: any) => {
+    showConfirm("Hapus Rasio?", `Hapus rumus "${item.name}"?`, async () => {
+      setIsLoading(true);
+      try { await api.express.delete(`/gl/ratios/${item.id}`); showSuccess("Berhasil", "Dihapus."); fetchData(); }
+      catch (err: any) { showError("Gagal", err.message); }
+      finally { setIsLoading(false); }
     });
   };
 
   return (
-    <div className="p-6 min-h-[85vh] animate-in fade-in duration-500">
-      <StatusModal isOpen={isOpen} type={type} title={title} message={message} onConfirm={onConfirm} onClose={closeModal} isLoading={isActionLoading} />
-
-      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 mb-10">
-        <div className="space-y-2">
-          <div className="flex items-center gap-3">
-            <div className="p-3 bg-blue-600 rounded-2xl shadow-lg shadow-blue-200">
-              <Calculator className="text-white" size={28} />
-            </div>
-            <h1 className="text-4xl font-black tracking-tight text-gray-900">
-              Rumus <span className="text-blue-600">Rasio Keuangan</span>
-            </h1>
+    <div className="p-6 min-h-[85vh]">
+      <StatusModal isOpen={isOpen} type={type} title={title} message={message} onConfirm={onConfirm} onClose={closeModal} isLoading={isLoading} />
+      <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-6 mb-8">
+        <div className="flex items-center gap-3">
+          <div className="p-3 bg-indigo-600 rounded-2xl shadow-lg shadow-indigo-200"><Calculator className="text-white" size={28} /></div>
+          <div>
+            <h1 className="text-3xl font-black text-gray-900">Rumus <span className="text-indigo-600">Rasio Keuangan</span></h1>
+            <p className="text-gray-500 text-sm">Evaluasi kesehatan finansial dihitung real-time dari Laba Rugi & Neraca GL.</p>
           </div>
-          <p className="text-gray-500 font-medium ml-1">Kelola rumus kalkulasi rasio keuangan otomatis untuk analisis laporan keuangan.</p>
         </div>
-        <button
-          onClick={() => showSuccess("Info", "Fitur tambah rumus rasio akan segera tersedia.")}
-          className="flex items-center gap-3 bg-gray-900 hover:bg-blue-600 text-white px-8 py-4 rounded-2xl font-black text-sm transition-all shadow-xl hover:shadow-blue-200 active:scale-95"
-        >
-          <Plus size={20} strokeWidth={3} />
-          <span>Tambah Rumus Rasio</span>
+        <button onClick={() => { setEditing(null); setFormData({ code: "", name: "", category: "Profitabilitas", formula_description: "", numerator_type: "NET_INCOME", denominator_type: "NET_REVENUE", multiplier: 100, target_value: 10, unit: "%", is_active: 1 }); setIsModalOpen(true); }}
+          className="flex items-center gap-2 bg-gray-900 hover:bg-indigo-600 text-white px-6 py-3.5 rounded-2xl font-black text-sm shadow-lg">
+          <Plus size={18} /> Tambah Rumus Rasio
         </button>
       </div>
 
-      <div className="flex flex-nowrap overflow-x-auto gap-4 pb-4 mb-6 hide-scrollbar">
-        <StatCard icon={<Calculator size={20} />} iconBgColor="bg-blue-50" iconColor="text-blue-600" label="TOTAL RUMUS RASIO" value={data.length} />
-        <StatCard icon={<CheckCircle2 size={20} />} iconBgColor="bg-emerald-50" iconColor="text-emerald-600" label="LIKUIDITAS" value={data.filter(d => d.jenis_rasio === "Likuiditas").length} />
-        <StatCard icon={<CheckCircle2 size={20} />} iconBgColor="bg-indigo-50" iconColor="text-indigo-600" label="PROFITABILITAS" value={data.filter(d => d.jenis_rasio === "Profitabilitas").length} />
-      </div>
-
-      <div className="mb-8">
-        <FilterBar searchPlaceholder="Cari berdasarkan nama atau jenis rasio..." searchValue={search} onSearchChange={setSearch} />
-      </div>
-
-      <div className="bg-white rounded-2xl border border-gray-100 shadow-sm overflow-hidden min-h-[400px] flex flex-col">
-        <div className="overflow-x-auto">
-          <table className="min-w-full divide-y divide-gray-200">
-            <thead className="bg-white">
-              <tr className="border-b border-gray-100 text-left">
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Nama Rasio</th>
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Jenis Rasio</th>
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Formula</th>
-                <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Keterangan</th>
-                <th className="px-6 py-4 text-center text-[10px] font-black text-gray-400 uppercase tracking-widest">Status</th>
-                <th className="px-6 py-4 text-center text-[10px] font-black text-gray-400 uppercase tracking-widest">Aksi</th>
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-gray-50">
-              {loading ? (
-                <tr><td colSpan={6} className="text-center py-12 text-gray-400 font-medium">Memuat data...</td></tr>
-              ) : data.length > 0 ? (
-                data.filter(x => x.nama_rasio.toLowerCase().includes(search.toLowerCase()) || x.jenis_rasio.toLowerCase().includes(search.toLowerCase())).map((item) => (
-                  <tr key={item.id} className="hover:bg-gray-50/80 transition-colors">
-                    <td className="px-6 py-4">
-                      <div className="font-semibold text-gray-900">{item.nama_rasio}</div>
-                    </td>
-                    <td className="px-6 py-4 text-sm font-semibold text-indigo-600">{item.jenis_rasio}</td>
-                    <td className="px-6 py-4 font-mono text-xs text-gray-700 bg-gray-50/50 rounded px-2 py-1 max-w-[250px] overflow-x-auto">{item.formula}</td>
-                    <td className="px-6 py-4 text-xs text-gray-500 max-w-[200px] truncate">{item.deskripsi}</td>
-                    <td className="px-6 py-4 text-center">
-                      {item.is_active
-                        ? <span className="px-2 py-1 rounded-lg bg-emerald-100 text-emerald-700 text-[10px] font-bold uppercase tracking-wider">Aktif</span>
-                        : <span className="px-2 py-1 rounded-lg bg-gray-100 text-gray-600 text-[10px] font-bold uppercase tracking-wider">Nonaktif</span>}
-                    </td>
-                    <td className="px-6 py-4 text-center">
-                      <div className="flex items-center justify-center gap-2">
-                        <button className="p-1.5 text-blue-500 hover:text-blue-700 rounded-lg hover:bg-blue-50 transition-colors"><Edit2 size={16} /></button>
-                        <button onClick={() => handleDelete(item.id)} className="p-1.5 text-red-500 hover:text-red-700 rounded-lg hover:bg-red-50 transition-colors"><Trash2 size={16} /></button>
-                      </div>
-                    </td>
-                  </tr>
-                ))
-              ) : (
-                <tr><td colSpan={6} className="text-center py-16 text-gray-400 font-medium">Belum ada data rumus rasio.</td></tr>
-              )}
-            </tbody>
-          </table>
+      {loading ? <div className="text-center py-12 text-gray-400">Menghitung rasio dari Buku Besar...</div> : (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {ratios.map(r => (
+            <div key={r.id} className="bg-white rounded-2xl border border-gray-100 shadow-sm p-6 flex flex-col justify-between space-y-4">
+              <div>
+                <div className="flex justify-between items-start">
+                  <span className="px-2.5 py-1 bg-indigo-50 text-indigo-700 rounded-full text-xs font-black">{r.code} • {r.category}</span>
+                  <div className="flex gap-1">
+                    <button onClick={() => { setEditing(r); setFormData(r); setIsModalOpen(true); }} className="p-1.5 text-indigo-600 hover:bg-indigo-50 rounded-lg"><Edit2 size={14} /></button>
+                    <button onClick={() => handleDelete(r)} className="p-1.5 text-red-500 hover:bg-red-50 rounded-lg"><Trash2 size={14} /></button>
+                  </div>
+                </div>
+                <h3 className="text-lg font-black text-gray-900 mt-3">{r.name}</h3>
+                <p className="text-xs text-gray-500 mt-1">{r.formula_description}</p>
+              </div>
+              <div className="border-t pt-4 flex items-end justify-between">
+                <div>
+                  <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Nilai Aktual GL</span>
+                  <div className="text-3xl font-black text-indigo-700 flex items-center gap-1.5">
+                    {Number(r.actual_value || 0).toLocaleString("id-ID")}{r.unit}
+                    <TrendingUp size={18} className="text-emerald-500" />
+                  </div>
+                </div>
+                <div className="text-right">
+                  <span className="text-[10px] font-black text-gray-400 uppercase">Target</span>
+                  <div className="text-sm font-bold text-gray-700">{r.target_value}{r.unit}</div>
+                </div>
+              </div>
+            </div>
+          ))}
         </div>
-        <TablePagination page={page} totalPages={totalPages} totalItems={data.length} onPageChange={fetchData} />
-      </div>
+      )}
+
+      {isModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4">
+          <div className="bg-white rounded-3xl w-full max-w-lg overflow-hidden shadow-2xl">
+            <div className="px-6 py-4 border-b flex justify-between items-center bg-gray-50">
+              <h3 className="font-black text-lg">{editing ? "Edit Rasio Keuangan" : "Tambah Rasio Keuangan"}</h3>
+              <button onClick={() => setIsModalOpen(false)}><X size={18} /></button>
+            </div>
+            <form onSubmit={handleSave} className="p-6 space-y-4">
+              <div className="grid grid-cols-2 gap-4">
+                <div><label className="text-xs font-bold uppercase text-gray-500">Kode *</label><input required value={formData.code} onChange={e => setFormData({ ...formData, code: e.target.value })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" /></div>
+                <div><label className="text-xs font-bold uppercase text-gray-500">Kategori</label><input value={formData.category} onChange={e => setFormData({ ...formData, category: e.target.value })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" /></div>
+              </div>
+              <div><label className="text-xs font-bold uppercase text-gray-500">Nama Rasio *</label><input required value={formData.name} onChange={e => setFormData({ ...formData, name: e.target.value })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" /></div>
+              <div><label className="text-xs font-bold uppercase text-gray-500">Deskripsi Rumus</label><input value={formData.formula_description} onChange={e => setFormData({ ...formData, formula_description: e.target.value })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" /></div>
+              <div className="grid grid-cols-2 gap-4">
+                <div><label className="text-xs font-bold uppercase text-gray-500">Pembilang (Numerator)</label><select value={formData.numerator_type} onChange={e => setFormData({ ...formData, numerator_type: e.target.value })} className="mt-1 w-full px-3 py-2.5 border rounded-xl text-sm">{METRIC_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select></div>
+                <div><label className="text-xs font-bold uppercase text-gray-500">Penyebut (Denominator)</label><select value={formData.denominator_type} onChange={e => setFormData({ ...formData, denominator_type: e.target.value })} className="mt-1 w-full px-3 py-2.5 border rounded-xl text-sm">{METRIC_OPTIONS.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}</select></div>
+                <div><label className="text-xs font-bold uppercase text-gray-500">Pengali (100 untuk %)</label><input type="number" value={formData.multiplier} onChange={e => setFormData({ ...formData, multiplier: Number(e.target.value) })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" /></div>
+                <div><label className="text-xs font-bold uppercase text-gray-500">Target</label><input type="number" step="0.01" value={formData.target_value} onChange={e => setFormData({ ...formData, target_value: Number(e.target.value) })} className="mt-1 w-full px-3.5 py-2.5 border rounded-xl text-sm" /></div>
+              </div>
+              <div className="flex justify-end gap-2 pt-3 border-t">
+                <button type="button" onClick={() => setIsModalOpen(false)} className="px-4 py-2 border rounded-xl text-sm font-bold">Batal</button>
+                <button type="submit" className="px-5 py-2 bg-indigo-600 text-white rounded-xl text-sm font-bold">Simpan</button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

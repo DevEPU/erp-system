@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const accountingService = require('../services/accountingService');
 
 // Utility for BigInt serialization
 const serialize = (data) => {
@@ -101,17 +102,18 @@ exports.createAdjustment = async (req, res) => {
     const connection = await db.getConnection();
     try {
         await connection.beginTransaction();
-        const { date, note, items, warehouse_id } = req.body;
+        const { date, note, items, warehouse_id, coa_id } = req.body;
         const defaultWhId = Number(warehouse_id || 1);
 
         const reference = await exports.generateADJReference(connection);
 
         const [adjResult] = await connection.execute(
-            `INSERT INTO adjustments (reference, date, note, created_at, updated_at)
-             VALUES (?, ?, ?, NOW(), NOW())`,
-            [reference, date || new Date(), note || '']
+            `INSERT INTO adjustments (reference, date, note, coa_id, created_at, updated_at)
+             VALUES (?, ?, ?, ?, NOW(), NOW())`,
+            [reference, date || new Date(), note || '', coa_id || null]
         );
         const adjustmentId = adjResult.insertId;
+        let netValueDelta = 0;
 
         if (items && items.length > 0) {
             for (const item of items) {
@@ -139,7 +141,8 @@ exports.createAdjustment = async (req, res) => {
 
                 const qtyVal = Number(item.quantity);
                 const difference = item.type === 'addition' ? qtyVal : -qtyVal;
-                const unitPrice = Number(productInfo.product_price || 0);
+                const unitPrice = Number(item.unit_cost || productInfo.product_price || 0);
+                netValueDelta += difference * unitPrice;
 
                 // 1. Update or Insert warehouse_stocks for target warehouse
                 let wsQuery = 'SELECT id, qty_stock, hpp FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ?';
@@ -201,6 +204,32 @@ exports.createAdjustment = async (req, res) => {
                     [item.product_id, item.product_id]
                 );
             }
+        }
+
+        // GL INTEGRATION: Penyesuaian Stok Otomatis
+        const absDelta = accountingService.round2(Math.abs(netValueDelta));
+        if (absDelta > 0) {
+            const invCoa = await accountingService.resolveCoaId(connection, null, 'persediaan_barang', '11200');
+            const varCoa = await accountingService.resolveCoaId(connection, coa_id, 'selisih_stok', '51100');
+            const jLines = netValueDelta > 0
+                ? [
+                    { account_id: invCoa, debit: absDelta, credit: 0, description: `Penambahan Nilai Persediaan ${reference}` },
+                    { account_id: varCoa, debit: 0, credit: absDelta, description: `Selisih Lebih Penyesuaian Stok ${reference}` }
+                ]
+                : [
+                    { account_id: varCoa, debit: absDelta, credit: 0, description: `Selisih Kurang Penyesuaian Stok ${reference}` },
+                    { account_id: invCoa, debit: 0, credit: absDelta, description: `Pengurangan Nilai Persediaan ${reference}` }
+                ];
+            const posted = await accountingService.postJournal(connection, {
+                reference: `JV/${reference}`,
+                date: date || new Date(),
+                description: `Penyesuaian Stok ${reference} - ${note || ''}`,
+                sourceType: 'adjustments',
+                sourceId: adjustmentId,
+                journalType: 'AUTO',
+                lines: jLines
+            });
+            await connection.execute(`UPDATE adjustments SET journal_id = ? WHERE id = ?`, [posted?.journalId || null, adjustmentId]);
         }
 
         await connection.commit();

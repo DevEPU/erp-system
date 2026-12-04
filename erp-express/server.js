@@ -123,6 +123,9 @@ app.use('/api/internal-transfers', require('./src/routes/internalTransfer'));
 app.use('/api/ng-disposals', require('./src/routes/ngDisposal'));
 app.use('/api/export', require('./src/routes/exportRoutes'));
 app.use('/api/employees', employeeRoutes);
+app.use('/api/gl', require('./src/routes/generalLedger'));
+app.use('/api', require('./src/routes/cashBank'));
+app.use('/api', require('./src/routes/purchaseExtended'));
 
 // Main Route (Health Check)
 app.get('/', (req, res) => {

@@ -242,24 +242,24 @@ exports.deleteProductCategory = async (req, res) => {
 // 4. PPN & PPH
 exports.getPpn = async (req, res) => {
     try {
-        const [rows] = await db.execute('SELECT * FROM ppns ORDER BY id DESC');
+        const [rows] = await db.execute('SELECT p.*, c.code as coa_code, c.name as coa_name FROM ppns p LEFT JOIN chart_of_accounts c ON p.coa_id = c.id ORDER BY p.id DESC');
         return res.json({ data: serialize(rows) });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
 
 exports.createPpn = async (req, res) => {
-    const { name, rate } = req.body;
+    const { name, rate, coa_id, description } = req.body;
     try {
-        await db.execute('INSERT INTO ppns (name, rate, created_at, updated_at) VALUES (?, ?, NOW(), NOW())', [name, rate]);
+        await db.execute('INSERT INTO ppns (name, rate, coa_id, description, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())', [name, rate, coa_id || null, description || null]);
         return res.status(201).json({ success: true, message: 'PPN created' });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
 
 exports.updatePpn = async (req, res) => {
     const { id } = req.params;
-    const { name, rate } = req.body;
+    const { name, rate, coa_id, description } = req.body;
     try {
-        await db.execute('UPDATE ppns SET name = ?, rate = ?, updated_at = NOW() WHERE id = ?', [name, rate, id]);
+        await db.execute('UPDATE ppns SET name = ?, rate = ?, coa_id = ?, description = ?, updated_at = NOW() WHERE id = ?', [name, rate, coa_id || null, description || null, id]);
         return res.json({ success: true, message: 'PPN updated' });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
@@ -274,24 +274,24 @@ exports.deletePpn = async (req, res) => {
 
 exports.getPph = async (req, res) => {
     try {
-        const [rows] = await db.execute('SELECT * FROM pphs ORDER BY id DESC');
+        const [rows] = await db.execute('SELECT p.*, c.code as coa_code, c.name as coa_name FROM pphs p LEFT JOIN chart_of_accounts c ON p.coa_id = c.id ORDER BY p.id DESC');
         return res.json({ data: serialize(rows) });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
 
 exports.createPph = async (req, res) => {
-    const { name, rate } = req.body;
+    const { name, rate, coa_id, description } = req.body;
     try {
-        await db.execute('INSERT INTO pphs (name, rate, created_at, updated_at) VALUES (?, ?, NOW(), NOW())', [name, rate]);
+        await db.execute('INSERT INTO pphs (name, rate, coa_id, description, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())', [name, rate, coa_id || null, description || null]);
         return res.status(201).json({ success: true, message: 'PPH created' });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };
 
 exports.updatePph = async (req, res) => {
     const { id } = req.params;
-    const { name, rate } = req.body;
+    const { name, rate, coa_id, description } = req.body;
     try {
-        await db.execute('UPDATE pphs SET name = ?, rate = ?, updated_at = NOW() WHERE id = ?', [name, rate, id]);
+        await db.execute('UPDATE pphs SET name = ?, rate = ?, coa_id = ?, description = ?, updated_at = NOW() WHERE id = ?', [name, rate, coa_id || null, description || null, id]);
         return res.json({ success: true, message: 'PPH updated' });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
 };

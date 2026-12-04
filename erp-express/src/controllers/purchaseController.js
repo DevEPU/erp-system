@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const approvalService = require('../services/approvalService');
+const accountingService = require('../services/accountingService');
 
 // ─── Utility ────────────────────────────────────────────────────────────────
 const serialize = (data) => {
@@ -382,7 +383,8 @@ exports.createPurchase = async (req, res) => {
             tax_percentage, discount_percentage, shipping_amount,
             source_master_budget_id,
             source_budget_detail_id,
-            status: requestStatus, pr_type
+            status: requestStatus, pr_type,
+            bank_account_id, coa_id, tax_amount, discount_amount
         } = req.body;
 
         let supplierName = req.body.supplier_name || null;
@@ -511,16 +513,17 @@ exports.createPurchase = async (req, res) => {
                 note, tax_percentage, discount_percentage, shipping_amount,
                 borrowed_master_budget_id, borrowed_amount,
                 master_budget_id, due_amount, payment_status,
-                pr_type,
+                pr_type, bank_account_id, coa_id,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [
-                date, reference, department_id, calculatedTotal, budgetRequiredTotal,
+                date, reference, department_id, supplierIdNum, supplierName, calculatedTotal, budgetRequiredTotal,
                 mandatoryAmount, nonMandatoryAmount, requestStatus || 'Pending', userId,
                 prNote, tax_percentage || 0, discount_percentage || 0, shipping_amount || 0,
                 borrowedMasterBudgetId, totalBorrowedAmount,
                 primaryMasterBudget ? primaryMasterBudget.id : null,
-                calculatedTotal, 'Unpaid', pr_type || 'normal'
+                calculatedTotal, bank_account_id ? 'Paid' : 'Unpaid', pr_type || 'normal',
+                bank_account_id || null, coa_id || null
             ]
         );
         const purchaseId = pResult.insertId;
@@ -585,6 +588,47 @@ exports.createPurchase = async (req, res) => {
                 'UPDATE purchases SET status = ? WHERE id = ?',
                 [finalStatus, purchaseId]
             );
+        }
+
+        // GL INTEGRATION: Pembelian Langsung (pr_type === 'direct') posts automatically when approved
+        if (pr_type === 'direct' && String(finalStatus).toLowerCase() === 'approved') {
+            const discAmt = accountingService.round2(discount_amount !== undefined ? discount_amount : (calculatedTotal * Number(discount_percentage || 0) / 100));
+            const netBase = Math.max(0, accountingService.round2(calculatedTotal - discAmt));
+            const taxAmt = accountingService.round2(tax_amount !== undefined ? tax_amount : (netBase * Number(tax_percentage || 0) / 100));
+            const shipAmt = accountingService.round2(shipping_amount || 0);
+            const grandTotal = accountingService.round2(netBase + taxAmt + shipAmt);
+
+            if (grandTotal > 0) {
+                const debitInv = await accountingService.resolveCoaId(connection, coa_id, 'persediaan_barang', '11200');
+                const ppnCoa = await accountingService.resolveCoaId(connection, null, 'ppn_masukan', '11500');
+                const creditCoa = bank_account_id
+                    ? await accountingService.resolveBankCoaId(connection, bank_account_id, 'kas_besar', '11102')
+                    : await accountingService.resolveCoaId(connection, null, 'hutang_dagang', '21100');
+
+                const jLines = [
+                    { account_id: debitInv, debit: accountingService.round2(netBase + shipAmt), credit: 0, description: `Pembelian Langsung ${reference} - Persediaan/DPP` }
+                ];
+                if (taxAmt > 0) {
+                    jLines.push({ account_id: ppnCoa, debit: taxAmt, credit: 0, description: `Pembelian Langsung ${reference} - PPN Masukan` });
+                }
+                jLines.push({
+                    account_id: creditCoa, debit: 0, credit: grandTotal,
+                    description: `Pembelian Langsung ${reference} - ${bank_account_id ? 'Kas/Bank' : 'Hutang Dagang'}`
+                });
+
+                const posted = await accountingService.postJournal(connection, {
+                    reference: `JV/${reference}`,
+                    date,
+                    description: `Pembelian Langsung ${reference}${supplierName ? ' - ' + supplierName : ''}`,
+                    sourceType: 'purchases_direct',
+                    sourceId: purchaseId,
+                    journalType: 'AUTO',
+                    departmentId: department_id || null,
+                    createdBy: userId,
+                    lines: jLines
+                });
+                await connection.execute('UPDATE purchases SET total_amount = ?, journal_id = ? WHERE id = ?', [grandTotal, posted?.journalId || null, purchaseId]);
+            }
         }
 
         await connection.commit();
@@ -880,6 +924,7 @@ exports.deletePurchase = async (req, res) => {
             await connection.execute('DELETE FROM approval_requests WHERE id = ?', [app.id]);
         }
 
+        await accountingService.deleteJournalBySource(connection, 'purchases_direct', id);
         await connection.execute('DELETE FROM purchases WHERE id = ?', [id]);
 
         await connection.commit();

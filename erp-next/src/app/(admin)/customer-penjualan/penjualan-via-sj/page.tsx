@@ -52,7 +52,7 @@ export default function PenjualanViaSjPage() {
     sj_reference: "",
     date: new Date().toISOString().split("T")[0],
     note: "",
-    status: "Draft",
+    status: "Approved",
     details: []
   });
 
@@ -145,7 +145,7 @@ export default function PenjualanViaSjPage() {
       sj_reference: "",
       date: new Date().toISOString().split("T")[0],
       note: "",
-      status: "Draft",
+      status: "Approved",
       details: []
     });
     setSelectedInvoice(null);

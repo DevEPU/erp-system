@@ -8,6 +8,28 @@ Catatan lengkap seluruh riwayat pembaruan, perbaikan bug, perubahan database, da
 
 ## [2026-12-04]
 
+### Akuntansi Terpadu, Jurnal Otomatis, Buku Besar & Laporan Keuangan (7 Modul ERP)
+- **Database Migration & Seeding COA (`erp-express/src/migrations/complete_accounting_and_modules.js`):**
+  - Melengkapi struktur `chart_of_accounts` (`level`, `parent_id`, `category_id`, `normal_balance`, `report_group`, `is_header`, `opening_balance`, `description`) dan melakukan seeding **50 akun COA standar manufaktur** beserta kategori (`gl_categories`).
+  - Menambahkan tabel baru akuntansi & sub-modul: `gl_account_mappings`, `cost_centers`, `gl_budgeting`, `gl_budgeting_cc`, `financial_ratios`, `gl_templates`, `cash_transactions`, `bank_reconciliations`, `ap_payment_requests`, `import_expenses`.
+  - Memperluas kolom integrasi akuntansi (`journal_id`, `bank_account_id`, `coa_id`, `total_amount`, `ppn_amount`) pada tabel pembelian, penjualan, piutang, bank, penyesuaian stok, stock opname, `ppns`, dan `pphs`, serta mendaftarkan key permission laporan & kas/bank pada `permissions`.
+- **Mesin Jurnal Otomatis & Pelaporan (`erp-express/src/services/accountingService.js`):**
+  - Implementasi `postJournal`, `deleteJournalBySource`, `resolveCoaId`, `resolveBankCoaId`, dan `syncBankBalancesByCoaIds` dengan validasi keseimbangan `Debit == Kredit` secara atomik dan idempoten.
+  - Query laporan keuangan real-time langsung dari `journal_entries` + `journal_entry_lines`: `getGeneralLedger` (Buku Besar dengan saldo awal & saldo berjalan), `getTrialBalance` (Neraca Saldo), `getProfitAndLoss` (Laba Rugi), `getBalanceSheet` (Neraca), `getCashFlow` (Arus Kas), dan `getFinancialRatiosReport`.
+- **Controller & Route Backend Baru serta Integrasi Jurnal Otomatis:**
+  - `erp-express/src/controllers/generalLedgerController.js` & `erp-express/src/routes/generalLedger.js`: CRUD penuh Akun GL, GL Kategori, Cost Center, Budgeting GL & Cost Center, Rumus Rasio Keuangan, GL Templates, GL Default Mappings, Transaksi GL (Jurnal Manual & Otomatis), serta endpoint Buku Besar & Laporan Keuangan (`/api/gl/*`).
+  - `erp-express/src/controllers/cashBankController.js`, `erp-express/src/routes/cashBank.js`, `erp-express/src/controllers/bankAccountController.js`: Implementasi `cash-transactions` (Kas Masuk, Kas Keluar, Saldo Awal, Transfer Kas/Bank) dan `bank-reconciliations` (termasuk jurnal biaya admin & jasa giro) dengan sinkronisasi saldo rekening bank dari Buku Besar.
+  - **Supplier & Pembelian (`purchaseController.js`, `purchaseInvoiceController.js`, `purchasePaymentController.js`, `purchaseExtendedController.js`, `erp-express/src/routes/purchaseExtended.js`):** Upgrade Jurnal Otomatis pemisahan DPP & PPN Masukan pada Faktur Pembelian, perbaikan SQL & Jurnal Otomatis pada Pembelian Langsung (`pr_type === 'direct'`), Pelunasan Hutang, Biaya Impor (`/import-expenses`), Retur Pembelian & Retur PB (`/purchase-returns`), Pengajuan Pembayaran (`/ap-payment-requests`), Transaksi AP (`/transaksi-ap`), serta feed Jurnal AP/Pembelian/Biaya Impor (`/ap-journals`, `/purchase-journals`, `/import-expense-journals`).
+  - **Customer & Penjualan (`salesController.js`, `salesMasterController.js`):** Menambahkan Jurnal Otomatis penjualan + pengakuan HPP/Persediaan FG (saat `product_cost`/`hpp` tersedia) pada `penjualan_langsung`, `penjualan_via_sj`, `penjualan_via_so`, penerimaan kas/bank piutang (`penerimaan_piutang`, `transaksi_ar`), `retur_penjualan`, serta sinkronisasi `jurnal_ar` dan `jurnal_penjualan` ke `journal_entries`.
+  - **Persediaan & Lain-Lain (`adjustmentController.js`, `stockOpnameController.js`, `masterController.js`):** Jurnal Otomatis penyesuaian stok & rekonsiliasi stock opname ke COA persediaan vs selisih stok, serta dukungan `coa_id` pada `ppns` dan `pphs`.
+  - **Laporan Terpadu (`financialReportController.js`, `erp-express/src/routes/report.js`):** Menambahkan `/reports/sales`, `/reports/stock`, dan `/reports/financial`.
+- **Frontend UI (`erp-next`):**
+  - Menghubungkan seluruh 9 halaman modul **General Ledger** (`akun-gl`, `gl-kategori`, `departemen`, `cost-center`, `budgeting`, `budgeting-cc`, `rumus-rasio-keuangan`, `gl-template`, `transaksi-gl` dengan tab Jurnal & Buku Besar).
+  - Melengkapi **Kas & Bank** (`daftar`, `BankAccountModal.tsx` dengan pilihan COA & saldo awal, `transaksi`, `transaksi/baru`, membuat halaman baru `kas-bank/transfer`, serta melengkapi `rekonsiliasi` & `rekonsiliasi/baru`).
+  - Melengkapi **Supplier & Pembelian** (`pengajuan-pembayaran`, `retur-pembelian`, `retur-pb`, `transaksi-ap`, `biaya-impor`, `jurnal-ap`, `jurnal-pembelian`, `jurnal-biaya-impor-v2` + komponen `SubLedgerJournalView.tsx`).
+  - Memperbarui default status `Approved` pada halaman **Customer & Penjualan** (`penjualan-langsung`, `penjualan-via-sj`, `penjualan-via-so`, `penerimaan-piutang`, `transaksi-ar`, `retur-penjualan`) dan menambahkan tautan Konfigurasi Akuntansi GL pada `settings/general/page.tsx`.
+  - Membuat 3 halaman **Daftar Laporan**: [reports/penjualan/page.tsx](./erp-next/src/app/(admin)/reports/penjualan/page.tsx), [reports/stok/page.tsx](./erp-next/src/app/(admin)/reports/stok/page.tsx), dan [reports/keuangan/page.tsx](./erp-next/src/app/(admin)/reports/keuangan/page.tsx) (Laba Rugi, Neraca, Buku Besar, Neraca Saldo, Arus Kas, Rasio Keuangan).
+
 ### Dokumentasi & Aturan Workspace
 - Menambahkan [CHANGELOG.md](./CHANGELOG.md) yang merangkum seluruh histori pembaruan dari commit awal hingga pembaruan terbaru.
 - Menambahkan aturan workspace [GEMINI.md](./GEMINI.md) agar setiap pembaruan sistem berikutnya selalu dicatat di `CHANGELOG.md`.

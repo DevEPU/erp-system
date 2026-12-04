@@ -46,7 +46,7 @@ export default function ReturPenjualanPage() {
   const [isDetailOpen, setIsDetailOpen] = useState(false);
   const [selectedItem, setSelectedItem] = useState<ReturPenjualan | null>(null);
   const [formData, setFormData] = useState<ReturPenjualan>({
-    customer_id: "", invoice_reference: "", return_date: new Date().toISOString().split("T")[0], reason: "", status: "Draft", details: []
+    customer_id: "", invoice_reference: "", return_date: new Date().toISOString().split("T")[0], reason: "", status: "Approved", details: []
   });
 
   const [customers, setCustomers] = useState<any[]>([]);
@@ -112,7 +112,7 @@ export default function ReturPenjualanPage() {
           </div>
           <p className="text-gray-500 font-medium ml-1">Kelola data pengembalian barang dari customer (retur invoice).</p>
         </div>
-        <button onClick={() => { setFormData({ customer_id: "", invoice_reference: "", return_date: new Date().toISOString().split("T")[0], reason: "", status: "Draft", details: [] }); setSelectedItem(null); setIsModalOpen(true); }}
+        <button onClick={() => { setFormData({ customer_id: "", invoice_reference: "", return_date: new Date().toISOString().split("T")[0], reason: "", status: "Approved", details: [] }); setSelectedItem(null); setIsModalOpen(true); }}
           className="flex items-center gap-3 bg-gray-900 hover:bg-rose-600 text-white px-8 py-4 rounded-2xl font-black text-sm shadow-xl active:scale-95">
           <Plus size={20} strokeWidth={3} /><span>Tambah Baru</span>
         </button>

@@ -1,5 +1,90 @@
 const db = require('../config/db');
 const approvalService = require('../services/approvalService');
+const accountingService = require('../services/accountingService');
+
+// Compute COGS from warehouse_stocks / products master cost
+async function computeSalesCogs(conn, items = []) {
+    let cogs = 0;
+    for (const it of items) {
+        if (!it.product_id || accountingService.toNum(it.qty || it.qty_returned) <= 0) continue;
+        const qty = accountingService.toNum(it.qty || it.qty_returned);
+        const [wsRows] = await conn.query(
+            `SELECT COALESCE(NULLIF(MAX(ws.hpp), 0), NULLIF(p.product_cost, 0), 0) AS unit_cost
+             FROM products p
+             LEFT JOIN warehouse_stocks ws ON ws.product_id = p.id
+             WHERE p.id = ?
+             GROUP BY p.id`,
+            [it.product_id]
+        );
+        const unitCost = accountingService.toNum(wsRows[0]?.unit_cost || 0);
+        if (unitCost > 0) cogs += qty * unitCost;
+    }
+    return accountingService.round2(cogs);
+}
+
+async function postSalesDocumentJournal(conn, {
+    table, sourceType, sourceId, reference, date, label,
+    customerId, items = [], ppnPercentage = 0, ppnAmount = null, discountAmount = 0,
+    paymentMethod = null, bankAccountId = null, status = 'Posted', userId = null
+}) {
+    if (String(status).toLowerCase() === 'cancelled' || String(status).toLowerCase() === 'draft') {
+        await accountingService.deleteJournalBySource(conn, sourceType, sourceId);
+        await conn.query(`UPDATE ${table} SET journal_id = NULL WHERE id = ?`, [sourceId]);
+        return null;
+    }
+
+    const gross = accountingService.round2(items.reduce((s, it) => s + accountingService.toNum(it.qty) * accountingService.toNum(it.price), 0));
+    const disc = accountingService.round2(discountAmount);
+    const netSales = Math.max(0, accountingService.round2(gross - disc));
+    const tax = ppnAmount !== null && ppnAmount !== undefined
+        ? accountingService.round2(ppnAmount)
+        : accountingService.round2((netSales * accountingService.toNum(ppnPercentage)) / 100);
+    const grandTotal = accountingService.round2(netSales + tax);
+
+    await conn.query(
+        `UPDATE ${table} SET total_amount = ?, ppn_percentage = ?, ppn_amount = ?, discount_amount = ? WHERE id = ?`,
+        [grandTotal, accountingService.toNum(ppnPercentage), tax, disc, sourceId]
+    );
+
+    if (grandTotal <= 0) return null;
+
+    const isCash = ['tunai', 'cash', 'transfer', 'transfer bank'].includes(String(paymentMethod || '').toLowerCase()) || Boolean(bankAccountId);
+    const debitAccountId = isCash
+        ? await accountingService.resolveBankCoaId(conn, bankAccountId, 'kas_besar', '11102')
+        : await accountingService.resolveCoaId(conn, null, 'piutang_usaha', '11300');
+    const salesCoa = await accountingService.resolveCoaId(conn, null, 'penjualan', '41000');
+    const ppnOutCoa = await accountingService.resolveCoaId(conn, null, 'ppn_keluaran', '21200');
+
+    const lines = [
+        { account_id: debitAccountId, debit: grandTotal, credit: 0, description: `${label} ${reference} - ${isCash ? 'Penerimaan Kas/Bank' : 'Piutang Usaha'}` },
+        { account_id: salesCoa, debit: 0, credit: netSales, description: `${label} ${reference} - Pendapatan Penjualan` }
+    ];
+    if (tax > 0) {
+        lines.push({ account_id: ppnOutCoa, debit: 0, credit: tax, description: `${label} ${reference} - PPN Keluaran` });
+    }
+
+    // Perpetual HPP & FG inventory reduction when product_cost / HPP exists
+    const cogsTotal = await computeSalesCogs(conn, items);
+    if (cogsTotal > 0) {
+        const hppCoa = await accountingService.resolveCoaId(conn, null, 'hpp', '51000');
+        const fgCoa = await accountingService.resolveCoaId(conn, null, 'persediaan_fg', '11420');
+        lines.push({ account_id: hppCoa, debit: cogsTotal, credit: 0, description: `${label} ${reference} - Beban Pokok Penjualan (HPP)` });
+        lines.push({ account_id: fgCoa, debit: 0, credit: cogsTotal, description: `${label} ${reference} - Pengurangan Persediaan FG` });
+    }
+
+    const posted = await accountingService.postJournal(conn, {
+        reference: `JV/${reference}`,
+        date: date || new Date(),
+        description: `${label} ${reference}`,
+        sourceType,
+        sourceId,
+        journalType: 'AUTO',
+        createdBy: userId,
+        lines
+    });
+    await conn.query(`UPDATE ${table} SET journal_id = ? WHERE id = ?`, [posted?.journalId || null, sourceId]);
+    return posted;
+}
 
 // ─── Utility ────────────────────────────────────────────────────────────────
 const serialize = (data) => {
@@ -736,33 +821,94 @@ exports.getTransaksiArById = async (req, res) => {
 };
 
 exports.createTransaksiAr = async (req, res) => {
+    const conn = await db.getConnection();
     try {
-        const { customer_id, invoice_reference, amount, payment_method, date, note, status } = req.body;
+        await conn.beginTransaction();
+        const { customer_id, invoice_reference, amount, payment_method, bank_account_id, coa_id, date, note, status } = req.body;
         const reference = req.body.reference || await genRef('TAR');
-        const [result] = await db.query(
-            `INSERT INTO transaksi_ar (reference, customer_id, invoice_reference, amount, payment_method, date, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
-            [reference, customer_id || null, invoice_reference || null, amount || 0, payment_method || null, date || null, note || null, status || 'Draft']
+        const finalStatus = status || 'Posted';
+        const txDate = date || accountingService.formatDate(new Date());
+        const [result] = await conn.query(
+            `INSERT INTO transaksi_ar (reference, customer_id, invoice_reference, amount, payment_method, bank_account_id, coa_id, date, note, status, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+            [reference, customer_id || null, invoice_reference || null, amount || 0, payment_method || 'Transfer Bank', bank_account_id || null, coa_id || null, txDate, note || null, finalStatus]
         );
-        res.status(201).json({ success: true, id: result.insertId, reference });
-    } catch (e) { res.status(500).json({ message: e.message }); }
+        const arId = result.insertId;
+        const amt = accountingService.round2(amount || 0);
+        if (amt > 0 && finalStatus.toLowerCase() !== 'cancelled') {
+            const debitCoa = await accountingService.resolveBankCoaId(conn, bank_account_id, String(payment_method).toLowerCase().includes('kas') ? 'kas_besar' : 'bank_default', '11110');
+            const arCoa = await accountingService.resolveCoaId(conn, coa_id, 'piutang_usaha', '11300');
+            const posted = await accountingService.postJournal(conn, {
+                reference: `JV/${reference}`,
+                date: txDate,
+                description: `Transaksi A.R. ${reference} (${invoice_reference || '-'})`,
+                sourceType: 'transaksi_ar',
+                sourceId: arId,
+                journalType: 'AUTO',
+                createdBy: req.user?.id || null,
+                lines: [
+                    { account_id: debitCoa, debit: amt, credit: 0, description: `Penerimaan A.R. ${reference}` },
+                    { account_id: arCoa, debit: 0, credit: amt, description: `Pengurangan Piutang ${reference}` }
+                ]
+            });
+            await conn.query(`UPDATE transaksi_ar SET journal_id = ? WHERE id = ?`, [posted?.journalId || null, arId]);
+        }
+        await conn.commit();
+        res.status(201).json({ success: true, id: arId, reference });
+    } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
+    finally { conn.release(); }
 };
 
 exports.updateTransaksiAr = async (req, res) => {
+    const conn = await db.getConnection();
     try {
-        const { customer_id, invoice_reference, amount, payment_method, date, note, status } = req.body;
-        await db.query(
-            `UPDATE transaksi_ar SET customer_id=?, invoice_reference=?, amount=?, payment_method=?, date=?, note=?, status=?, updated_at=NOW() WHERE id=?`,
-            [customer_id || null, invoice_reference || null, amount || 0, payment_method || null, date || null, note || null, status || 'Draft', req.params.id]
+        await conn.beginTransaction();
+        const { id } = req.params;
+        const { customer_id, invoice_reference, amount, payment_method, bank_account_id, coa_id, date, note, status } = req.body;
+        const finalStatus = status || 'Posted';
+        const txDate = date || accountingService.formatDate(new Date());
+        await conn.query(
+            `UPDATE transaksi_ar SET customer_id=?, invoice_reference=?, amount=?, payment_method=?, bank_account_id=?, coa_id=?, date=?, note=?, status=?, updated_at=NOW() WHERE id=?`,
+            [customer_id || null, invoice_reference || null, amount || 0, payment_method || 'Transfer Bank', bank_account_id || null, coa_id || null, txDate, note || null, finalStatus, id]
         );
+        const [rows] = await conn.query(`SELECT reference FROM transaksi_ar WHERE id=?`, [id]);
+        const ref = rows[0]?.reference || `TAR-${id}`;
+        const amt = accountingService.round2(amount || 0);
+        if (amt > 0 && finalStatus.toLowerCase() !== 'cancelled') {
+            const debitCoa = await accountingService.resolveBankCoaId(conn, bank_account_id, String(payment_method).toLowerCase().includes('kas') ? 'kas_besar' : 'bank_default', '11110');
+            const arCoa = await accountingService.resolveCoaId(conn, coa_id, 'piutang_usaha', '11300');
+            const posted = await accountingService.postJournal(conn, {
+                reference: `JV/${ref}`,
+                date: txDate,
+                description: `Transaksi A.R. ${ref} (${invoice_reference || '-'})`,
+                sourceType: 'transaksi_ar',
+                sourceId: id,
+                journalType: 'AUTO',
+                createdBy: req.user?.id || null,
+                lines: [
+                    { account_id: debitCoa, debit: amt, credit: 0, description: `Penerimaan A.R. ${ref}` },
+                    { account_id: arCoa, debit: 0, credit: amt, description: `Pengurangan Piutang ${ref}` }
+                ]
+            });
+            await conn.query(`UPDATE transaksi_ar SET journal_id = ? WHERE id = ?`, [posted?.journalId || null, id]);
+        } else {
+            await accountingService.deleteJournalBySource(conn, 'transaksi_ar', id);
+        }
+        await conn.commit();
         res.json({ success: true });
-    } catch (e) { res.status(500).json({ message: e.message }); }
+    } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
+    finally { conn.release(); }
 };
 
 exports.deleteTransaksiAr = async (req, res) => {
+    const conn = await db.getConnection();
     try {
-        await db.execute('DELETE FROM transaksi_ar WHERE id=?', [req.params.id]);
+        await conn.beginTransaction();
+        await accountingService.deleteJournalBySource(conn, 'transaksi_ar', req.params.id);
+        await conn.execute('DELETE FROM transaksi_ar WHERE id=?', [req.params.id]);
+        await conn.commit();
         res.json({ success: true });
-    } catch (e) { res.status(500).json({ message: e.message }); }
+    } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
+    finally { conn.release(); }
 };
 
 // Helper for generating standard CRUD on tables with details (SJ, Retur SJ, Penjualan Via SJ, Penjualan Via SO, Penjualan Langsung)
@@ -1122,27 +1268,44 @@ exports.updateReturSuratJalan = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 exports.getPenjualanViaSj = getGenericWithDetails('penjualan_via_sj', 'penjualan_via_sj_details', 'sales_id');
 exports.getPenjualanViaSjById = getGenericWithDetailsById('penjualan_via_sj', 'penjualan_via_sj_details', 'sales_id');
-exports.deletePenjualanViaSj = deleteGenericWithDetails('penjualan_via_sj');
+exports.deletePenjualanViaSj = async (req, res) => {
+    const conn = await db.getConnection();
+    try {
+        await conn.beginTransaction();
+        await accountingService.deleteJournalBySource(conn, 'penjualan_via_sj', req.params.id);
+        await conn.execute(`DELETE FROM penjualan_via_sj WHERE id=?`, [req.params.id]);
+        await conn.commit();
+        res.json({ success: true });
+    } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
+    finally { conn.release(); }
+};
 
 exports.createPenjualanViaSj = async (req, res) => {
     const conn = await db.getConnection();
     try {
         await conn.beginTransaction();
-        const { customer_id, sj_reference, date, note, items } = req.body;
+        const { customer_id, sj_reference, date, note, status, items, details, ppn_percentage, ppn_amount, discount_amount, payment_method, bank_account_id } = req.body;
+        const finalItems = items || details || [];
         const reference = req.body.reference || await genRef('VSJ');
+        const finalStatus = status || 'Posted';
         const [h] = await conn.query(
-            `INSERT INTO penjualan_via_sj (reference, customer_id, sj_reference, date, note, status, created_at, updated_at) VALUES (?,?,?,?,?, 'Draft', NOW(), NOW())`,
-            [reference, customer_id||null, sj_reference||null, date||null, note||null]
+            `INSERT INTO penjualan_via_sj (reference, customer_id, sj_reference, date, note, payment_method, bank_account_id, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
+            [reference, customer_id||null, sj_reference||null, date||accountingService.formatDate(new Date()), note||null, payment_method||null, bank_account_id||null, finalStatus]
         );
         const salesId = h.insertId;
-        if (items?.length) {
-            for (const it of items) {
-                await conn.query(
-                    `INSERT INTO penjualan_via_sj_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
-                    [salesId, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
-                );
-            }
+        for (const it of finalItems) {
+            await conn.query(
+                `INSERT INTO penjualan_via_sj_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
+                [salesId, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
+            );
         }
+        await postSalesDocumentJournal(conn, {
+            table: 'penjualan_via_sj', sourceType: 'penjualan_via_sj', sourceId: salesId, reference,
+            date: date || new Date(), label: 'Penjualan Via S.J.', customerId: customer_id,
+            items: finalItems, ppnPercentage: ppn_percentage || 0, ppnAmount: ppn_amount,
+            discountAmount: discount_amount || 0, paymentMethod: payment_method, bankAccountId: bank_account_id,
+            status: finalStatus, userId: req.user?.id || null
+        });
         await conn.commit();
         res.status(201).json({ success: true, id: salesId, reference });
     } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
@@ -1154,20 +1317,31 @@ exports.updatePenjualanViaSj = async (req, res) => {
     try {
         await conn.beginTransaction();
         const { id } = req.params;
-        const { customer_id, sj_reference, date, note, status, items } = req.body;
+        const { customer_id, sj_reference, date, note, status, items, details, ppn_percentage, ppn_amount, discount_amount, payment_method, bank_account_id } = req.body;
+        const finalItems = items || details;
+        const finalStatus = status || 'Posted';
         await conn.query(
-            `UPDATE penjualan_via_sj SET customer_id=?, sj_reference=?, date=?, note=?, status=?, updated_at=NOW() WHERE id=?`,
-            [customer_id||null, sj_reference||null, date||null, note||null, status||'Draft', id]
+            `UPDATE penjualan_via_sj SET customer_id=?, sj_reference=?, date=?, note=?, payment_method=?, bank_account_id=?, status=?, updated_at=NOW() WHERE id=?`,
+            [customer_id||null, sj_reference||null, date||accountingService.formatDate(new Date()), note||null, payment_method||null, bank_account_id||null, finalStatus, id]
         );
-        if (items) {
+        if (finalItems) {
             await conn.execute(`DELETE FROM penjualan_via_sj_details WHERE sales_id=?`, [id]);
-            for (const it of items) {
+            for (const it of finalItems) {
                 await conn.query(
                     `INSERT INTO penjualan_via_sj_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
                     [id, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
                 );
             }
         }
+        const [hdr] = await conn.query(`SELECT reference, date FROM penjualan_via_sj WHERE id=?`, [id]);
+        const [dbItems] = finalItems ? [finalItems] : await conn.query(`SELECT * FROM penjualan_via_sj_details WHERE sales_id=?`, [id]);
+        await postSalesDocumentJournal(conn, {
+            table: 'penjualan_via_sj', sourceType: 'penjualan_via_sj', sourceId: id, reference: hdr[0]?.reference || `VSJ-${id}`,
+            date: date || hdr[0]?.date || new Date(), label: 'Penjualan Via S.J.', customerId: customer_id,
+            items: dbItems, ppnPercentage: ppn_percentage || 0, ppnAmount: ppn_amount,
+            discountAmount: discount_amount || 0, paymentMethod: payment_method, bankAccountId: bank_account_id,
+            status: finalStatus, userId: req.user?.id || null
+        });
         await conn.commit();
         res.json({ success: true });
     } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
@@ -1179,27 +1353,44 @@ exports.updatePenjualanViaSj = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 exports.getPenjualanViaSo = getGenericWithDetails('penjualan_via_so', 'penjualan_via_so_details', 'sales_id');
 exports.getPenjualanViaSoById = getGenericWithDetailsById('penjualan_via_so', 'penjualan_via_so_details', 'sales_id');
-exports.deletePenjualanViaSo = deleteGenericWithDetails('penjualan_via_so');
+exports.deletePenjualanViaSo = async (req, res) => {
+    const conn = await db.getConnection();
+    try {
+        await conn.beginTransaction();
+        await accountingService.deleteJournalBySource(conn, 'penjualan_via_so', req.params.id);
+        await conn.execute(`DELETE FROM penjualan_via_so WHERE id=?`, [req.params.id]);
+        await conn.commit();
+        res.json({ success: true });
+    } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
+    finally { conn.release(); }
+};
 
 exports.createPenjualanViaSo = async (req, res) => {
     const conn = await db.getConnection();
     try {
         await conn.beginTransaction();
-        const { customer_id, order_sheet_ref, date, note, items } = req.body;
+        const { customer_id, order_sheet_ref, date, note, status, items, details, ppn_percentage, ppn_amount, discount_amount, payment_method, bank_account_id } = req.body;
+        const finalItems = items || details || [];
         const reference = req.body.reference || await genRef('VSO');
+        const finalStatus = status || 'Posted';
         const [h] = await conn.query(
-            `INSERT INTO penjualan_via_so (reference, customer_id, order_sheet_ref, date, note, status, created_at, updated_at) VALUES (?,?,?,?,?, 'Draft', NOW(), NOW())`,
-            [reference, customer_id||null, order_sheet_ref||null, date||null, note||null]
+            `INSERT INTO penjualan_via_so (reference, customer_id, order_sheet_ref, date, note, payment_method, bank_account_id, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
+            [reference, customer_id||null, order_sheet_ref||null, date||accountingService.formatDate(new Date()), note||null, payment_method||null, bank_account_id||null, finalStatus]
         );
         const salesId = h.insertId;
-        if (items?.length) {
-            for (const it of items) {
-                await conn.query(
-                    `INSERT INTO penjualan_via_so_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
-                    [salesId, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
-                );
-            }
+        for (const it of finalItems) {
+            await conn.query(
+                `INSERT INTO penjualan_via_so_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
+                [salesId, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
+            );
         }
+        await postSalesDocumentJournal(conn, {
+            table: 'penjualan_via_so', sourceType: 'penjualan_via_so', sourceId: salesId, reference,
+            date: date || new Date(), label: 'Penjualan Via S.O.', customerId: customer_id,
+            items: finalItems, ppnPercentage: ppn_percentage || 0, ppnAmount: ppn_amount,
+            discountAmount: discount_amount || 0, paymentMethod: payment_method, bankAccountId: bank_account_id,
+            status: finalStatus, userId: req.user?.id || null
+        });
         await conn.commit();
         res.status(201).json({ success: true, id: salesId, reference });
     } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
@@ -1211,20 +1402,31 @@ exports.updatePenjualanViaSo = async (req, res) => {
     try {
         await conn.beginTransaction();
         const { id } = req.params;
-        const { customer_id, order_sheet_ref, date, note, status, items } = req.body;
+        const { customer_id, order_sheet_ref, date, note, status, items, details, ppn_percentage, ppn_amount, discount_amount, payment_method, bank_account_id } = req.body;
+        const finalItems = items || details;
+        const finalStatus = status || 'Posted';
         await conn.query(
-            `UPDATE penjualan_via_so SET customer_id=?, order_sheet_ref=?, date=?, note=?, status=?, updated_at=NOW() WHERE id=?`,
-            [customer_id||null, order_sheet_ref||null, date||null, note||null, status||'Draft', id]
+            `UPDATE penjualan_via_so SET customer_id=?, order_sheet_ref=?, date=?, note=?, payment_method=?, bank_account_id=?, status=?, updated_at=NOW() WHERE id=?`,
+            [customer_id||null, order_sheet_ref||null, date||accountingService.formatDate(new Date()), note||null, payment_method||null, bank_account_id||null, finalStatus, id]
         );
-        if (items) {
+        if (finalItems) {
             await conn.execute(`DELETE FROM penjualan_via_so_details WHERE sales_id=?`, [id]);
-            for (const it of items) {
+            for (const it of finalItems) {
                 await conn.query(
                     `INSERT INTO penjualan_via_so_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
                     [id, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
                 );
             }
         }
+        const [hdr] = await conn.query(`SELECT reference, date FROM penjualan_via_so WHERE id=?`, [id]);
+        const [dbItems] = finalItems ? [finalItems] : await conn.query(`SELECT * FROM penjualan_via_so_details WHERE sales_id=?`, [id]);
+        await postSalesDocumentJournal(conn, {
+            table: 'penjualan_via_so', sourceType: 'penjualan_via_so', sourceId: id, reference: hdr[0]?.reference || `VSO-${id}`,
+            date: date || hdr[0]?.date || new Date(), label: 'Penjualan Via S.O.', customerId: customer_id,
+            items: dbItems, ppnPercentage: ppn_percentage || 0, ppnAmount: ppn_amount,
+            discountAmount: discount_amount || 0, paymentMethod: payment_method, bankAccountId: bank_account_id,
+            status: finalStatus, userId: req.user?.id || null
+        });
         await conn.commit();
         res.json({ success: true });
     } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
@@ -1236,27 +1438,44 @@ exports.updatePenjualanViaSo = async (req, res) => {
 // ═══════════════════════════════════════════════════════════════════════════
 exports.getPenjualanLangsung = getGenericWithDetails('penjualan_langsung', 'penjualan_langsung_details', 'sales_id');
 exports.getPenjualanLangsungById = getGenericWithDetailsById('penjualan_langsung', 'penjualan_langsung_details', 'sales_id');
-exports.deletePenjualanLangsung = deleteGenericWithDetails('penjualan_langsung');
+exports.deletePenjualanLangsung = async (req, res) => {
+    const conn = await db.getConnection();
+    try {
+        await conn.beginTransaction();
+        await accountingService.deleteJournalBySource(conn, 'penjualan_langsung', req.params.id);
+        await conn.execute(`DELETE FROM penjualan_langsung WHERE id=?`, [req.params.id]);
+        await conn.commit();
+        res.json({ success: true });
+    } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
+    finally { conn.release(); }
+};
 
 exports.createPenjualanLangsung = async (req, res) => {
     const conn = await db.getConnection();
     try {
         await conn.beginTransaction();
-        const { customer_id, date, note, items } = req.body;
+        const { customer_id, date, note, status, items, details, ppn_percentage, ppn_amount, discount_amount, payment_method, bank_account_id } = req.body;
+        const finalItems = items || details || [];
         const reference = req.body.reference || await genRef('DIR');
+        const finalStatus = status || 'Posted';
         const [h] = await conn.query(
-            `INSERT INTO penjualan_langsung (reference, customer_id, date, note, status, created_at, updated_at) VALUES (?,?,?,?,'Draft',NOW(),NOW())`,
-            [reference, customer_id||null, date||null, note||null]
+            `INSERT INTO penjualan_langsung (reference, customer_id, date, note, payment_method, bank_account_id, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())`,
+            [reference, customer_id||null, date||accountingService.formatDate(new Date()), note||null, payment_method||'Tunai', bank_account_id||null, finalStatus]
         );
         const salesId = h.insertId;
-        if (items?.length) {
-            for (const it of items) {
-                await conn.query(
-                    `INSERT INTO penjualan_langsung_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
-                    [salesId, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
-                );
-            }
+        for (const it of finalItems) {
+            await conn.query(
+                `INSERT INTO penjualan_langsung_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
+                [salesId, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
+            );
         }
+        await postSalesDocumentJournal(conn, {
+            table: 'penjualan_langsung', sourceType: 'penjualan_langsung', sourceId: salesId, reference,
+            date: date || new Date(), label: 'Penjualan Langsung', customerId: customer_id,
+            items: finalItems, ppnPercentage: ppn_percentage || 0, ppnAmount: ppn_amount,
+            discountAmount: discount_amount || 0, paymentMethod: payment_method || 'Tunai', bankAccountId: bank_account_id,
+            status: finalStatus, userId: req.user?.id || null
+        });
         await conn.commit();
         res.status(201).json({ success: true, id: salesId, reference });
     } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
@@ -1268,20 +1487,31 @@ exports.updatePenjualanLangsung = async (req, res) => {
     try {
         await conn.beginTransaction();
         const { id } = req.params;
-        const { customer_id, date, note, status, items } = req.body;
+        const { customer_id, date, note, status, items, details, ppn_percentage, ppn_amount, discount_amount, payment_method, bank_account_id } = req.body;
+        const finalItems = items || details;
+        const finalStatus = status || 'Posted';
         await conn.query(
-            `UPDATE penjualan_langsung SET customer_id=?, date=?, note=?, status=?, updated_at=NOW() WHERE id=?`,
-            [customer_id||null, date||null, note||null, status||'Draft', id]
+            `UPDATE penjualan_langsung SET customer_id=?, date=?, note=?, payment_method=?, bank_account_id=?, status=?, updated_at=NOW() WHERE id=?`,
+            [customer_id||null, date||accountingService.formatDate(new Date()), note||null, payment_method||'Tunai', bank_account_id||null, finalStatus, id]
         );
-        if (items) {
+        if (finalItems) {
             await conn.execute(`DELETE FROM penjualan_langsung_details WHERE sales_id=?`, [id]);
-            for (const it of items) {
+            for (const it of finalItems) {
                 await conn.query(
                     `INSERT INTO penjualan_langsung_details (sales_id, product_id, product_name, product_code, product_unit, qty, price, sub_total, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
                     [id, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty||0, it.price||0, (it.qty||0)*(it.price||0)]
                 );
             }
         }
+        const [hdr] = await conn.query(`SELECT reference, date FROM penjualan_langsung WHERE id=?`, [id]);
+        const [dbItems] = finalItems ? [finalItems] : await conn.query(`SELECT * FROM penjualan_langsung_details WHERE sales_id=?`, [id]);
+        await postSalesDocumentJournal(conn, {
+            table: 'penjualan_langsung', sourceType: 'penjualan_langsung', sourceId: id, reference: hdr[0]?.reference || `DIR-${id}`,
+            date: date || hdr[0]?.date || new Date(), label: 'Penjualan Langsung', customerId: customer_id,
+            items: dbItems, ppnPercentage: ppn_percentage || 0, ppnAmount: ppn_amount,
+            discountAmount: discount_amount || 0, paymentMethod: payment_method || 'Tunai', bankAccountId: bank_account_id,
+            status: finalStatus, userId: req.user?.id || null
+        });
         await conn.commit();
         res.json({ success: true });
     } catch (e) { await conn.rollback(); res.status(500).json({ message: e.message }); }
