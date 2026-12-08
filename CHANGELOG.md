@@ -6,6 +6,22 @@ Catatan lengkap seluruh riwayat pembaruan, perbaikan bug, perubahan database, da
 
 ---
 
+## [2026-12-08]
+
+### Perbaikan Bug `POST /api/products` (`Column count doesn't match value count`)
+- Memperbaiki query `INSERT INTO products` di `createProduct` pada [productController.js](./erp-express/src/controllers/productController.js) yang sebelumnya memiliki 30 kolom namun hanya 29 placeholder `VALUES` (kurang 1 placeholder `?` untuk kolom `valuation_method`) sekaligus menambahkan fallback `?? null` / `|| null` agar parameter `undefined` tidak ditolak `mysql2`.
+
+---
+
+## [2026-12-07]
+
+### Dokumentasi Diagram Sistem & Alur Menu (Editable Draw.io)
+- Menambahkan file mentahan **Draw.io (`.drawio` XML)** yang dapat langsung dibuka, diedit, dan diekspor ke PNG/SVG/PDF resolusi tinggi:
+  - [erp-menu-flow.drawio](./docs/diagrams/erp-menu-flow.drawio): 5 tab diagram alur **Top-to-Bottom (`START` di atas hingga `END` di bawah)** dengan kartu poin penting terstruktur (`html=1` + badge level/step): *1. Full System ERP (Atas ke Bawah)*, *2. Jalur Pembelian (MRP-PR-PO-AP)*, *3. Jalur Produksi (WO-MPP-QC-FG)*, *4. Jalur Penjualan & AR*, serta *5. Kas Bank, GL & Laporan*.
+  - [erp-database-erd.drawio](./docs/diagrams/erp-database-erd.drawio): 5 tab Entity Relationship Diagram (ERD) database MySQL `db_ims_epu` dengan koordinat baris kolom tetap (non-overlapping), kode warna PK/FK kontras untuk Light/Dark mode, dan routing relasi bersih.
+
+---
+
 ## [2026-12-04]
 
 ### Akuntansi Terpadu, Jurnal Otomatis, Buku Besar & Laporan Keuangan (7 Modul ERP)

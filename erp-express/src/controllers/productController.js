@@ -709,11 +709,11 @@ exports.createProduct = async (req, res) => {
                 part_number, tax_item_code, brand, barcode, hsn_sat_code, 
                 purchase_price, weight_kg, volume_m3, shelf_life_days, lead_time_days, 
                 valuation_method, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [
-                product_code, product_name, category_id, product_unit, product_price || 0, 
-                supplier_id, is_asset || 0, is_mandatory || 0, product_note, 
-                min_qty || 0, max_qty || 0, min_order || 0, pcs_per_pack || 1, product_type, bom_code, 
+                product_code ?? null, product_name, category_id ?? null, product_unit ?? null, product_price || 0, 
+                supplier_id || null, is_asset || 0, is_mandatory || 0, product_note ?? null, 
+                min_qty || 0, max_qty || 0, min_order || 0, pcs_per_pack || 1, product_type ?? null, bom_code ?? null, 
                 part_number || null, tax_item_code || null,
                 brand || null, barcode || null, hsn_sat_code || null,
                 purchase_price || 0, weight_kg || 0, volume_m3 || 0,
