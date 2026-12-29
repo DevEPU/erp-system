@@ -20,10 +20,12 @@ import {
   X,
   Loader2,
   Cog,
-  Upload
+  Upload,
+  Flame
 } from "lucide-react";
 import ProductModal from "@/components/master-data/ProductModal";
 import ProductDetailModal from "@/components/master-data/ProductDetailModal";
+import NgCrusherInventoryModal from "@/components/master-data/NgCrusherInventoryModal";
 import usePermission from "@/hooks/usePermission";
 import StatusModal from "@/components/ui/StatusModal";
 import { useStatusModal } from "@/hooks/useStatusModal";
@@ -48,11 +50,20 @@ type Product = {
   max_qty: number;
   buy_price_l1?: number;
   sell_price_l1?: number;
+  status?: string;
+  total_ng_qty?: number;
+  total_hold_qty?: number;
+  total_quarantine_qty?: number;
+  actual_value?: number;
+  ng_value?: number;
   locations?: {
     warehouse_id: number | string;
     warehouse_name: string;
     warehouse_code: string;
     stock: number;
+    ng_stock?: number;
+    hold_stock?: number;
+    quarantine_stock?: number;
     aisle: string;
     min_qty: number;
     max_qty: number;
@@ -151,6 +162,21 @@ export default function ProductsPage() {
     setIsLoading: setActionLoading,
   } = useStatusModal();
 
+  const [isNgModalOpen, setIsNgModalOpen] = useState(false);
+  const [ngModalTab, setNgModalTab] = useState<"ng_queue" | "crusher_materials" | "crusher_history">("ng_queue");
+  const [ngFilterProductId, setNgFilterProductId] = useState<number | null>(null);
+  const [detailInitialFocusNg, setDetailInitialFocusNg] = useState(false);
+  const [ngOverviewSummary, setNgOverviewSummary] = useState<any>(null);
+
+  const fetchNgOverview = async () => {
+    try {
+      const res = await api.express.get("/products/ng-crusher-overview");
+      setNgOverviewSummary(res.data?.data?.summary || null);
+    } catch (e) {
+      console.error("Failed loading NG overview summary:", e);
+    }
+  };
+
   const fetchProducts = async (currentPage = 1) => {
     setLoading(true);
     try {
@@ -204,6 +230,7 @@ export default function ProductsPage() {
 
   useEffect(() => {
     fetchStats();
+    fetchNgOverview();
   }, []);
 
   useEffect(() => {
@@ -588,6 +615,80 @@ export default function ProductsPage() {
         </div>
       </div>
 
+      {/* Integrated Actual Stock, NG & Crusher Valuation Strip */}
+      <div className="bg-gradient-to-r from-slate-50 via-white to-purple-50/40 rounded-3xl border border-gray-100 p-4 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-6">
+          <div>
+            <p className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Total Nilai Stok Aktual (OK)</p>
+            <p className="text-base font-black text-gray-900">
+              Rp {Math.round(Number(ngOverviewSummary?.total_actual_value || 0)).toLocaleString("id-ID")}
+              <span className="ml-2 text-xs font-bold text-gray-400">
+                ({Number(ngOverviewSummary?.total_actual_qty || 0).toLocaleString("id-ID")} unit)
+              </span>
+            </p>
+          </div>
+
+          <div className="w-px h-8 bg-gray-200 hidden sm:block" />
+
+          <div
+            onClick={() => {
+              setNgFilterProductId(null);
+              setNgModalTab("ng_queue");
+              setIsNgModalOpen(true);
+            }}
+            className="cursor-pointer group"
+          >
+            <p className="text-[10px] font-black text-red-600 uppercase tracking-widest group-hover:underline">
+              Stok & Total Nilai NG / Quarantine
+            </p>
+            <p className="text-base font-black text-red-700">
+              Rp {Math.round(Number(ngOverviewSummary?.total_ng_value || 0) + Number(ngOverviewSummary?.total_quarantine_value || 0)).toLocaleString("id-ID")}
+              <span className="ml-2 text-xs font-bold text-red-500">
+                ({Number((ngOverviewSummary?.total_ng_qty || 0) + (ngOverviewSummary?.total_quarantine_qty || 0)).toLocaleString("id-ID")} NG)
+              </span>
+            </p>
+          </div>
+
+          <div className="w-px h-8 bg-gray-200 hidden sm:block" />
+
+          <div
+            onClick={() => {
+              setNgFilterProductId(null);
+              setNgModalTab("crusher_materials");
+              setIsNgModalOpen(true);
+            }}
+            className="cursor-pointer group"
+          >
+            <p className="text-[10px] font-black text-purple-600 uppercase tracking-widest group-hover:underline">
+              Total Nilai Material Crusher (MATKOM)
+            </p>
+            <p className="text-base font-black text-purple-800">
+              Rp {Math.round(Number(ngOverviewSummary?.total_crusher_material_value || 0)).toLocaleString("id-ID")}
+              <span className="ml-2 text-xs font-bold text-purple-500">
+                ({Number(ngOverviewSummary?.total_crusher_material_qty || 0).toLocaleString("id-ID")} unit)
+              </span>
+            </p>
+          </div>
+        </div>
+
+        <button
+          onClick={() => {
+            setNgFilterProductId(null);
+            setNgModalTab("ng_queue");
+            setIsNgModalOpen(true);
+          }}
+          className="flex items-center justify-center gap-2 px-5 py-2.5 rounded-2xl bg-gradient-to-r from-red-600 to-purple-600 hover:from-red-700 hover:to-purple-700 text-white text-xs font-black shadow-md shadow-red-100 transition-all active:scale-95 whitespace-nowrap"
+        >
+          <Flame size={15} />
+          <span>
+            Kelola & Selesaikan NG / Crusher
+            {Number(ngOverviewSummary?.pending_ng_disposal_count || 0) > 0
+              ? ` (${ngOverviewSummary.pending_ng_disposal_count})`
+              : ""}
+          </span>
+        </button>
+      </div>
+
       <div className="bg-white p-4 rounded-3xl border border-gray-100 shadow-sm flex flex-col md:flex-row gap-4">
         <div className="flex-1 relative">
           <Search
@@ -653,6 +754,9 @@ export default function ProductsPage() {
                 <th className="px-6 py-4 text-xs font-bold text-gray-400 uppercase tracking-wider text-center">
                   Total QTY
                 </th>
+                <th className="px-6 py-4 text-xs font-bold text-red-500 uppercase tracking-wider text-center bg-red-50/40 whitespace-nowrap">
+                  Stock NG
+                </th>
                 {can("create_products") && (
                   <>
                     <th className="px-6 py-4 text-xs font-bold text-gray-400 uppercase tracking-wider text-right">
@@ -687,6 +791,7 @@ export default function ProductsPage() {
                   <tr
                     key={`${p.id}_${idx}`}
                     onClick={() => {
+                        setDetailInitialFocusNg(false);
                         setSelectedDetailProduct(p);
                         setIsDetailModalOpen(true);
                     }}
@@ -732,6 +837,25 @@ export default function ProductsPage() {
                                             {isGudangView && loc.min_qty > 0 && loc.stock < loc.min_qty && loc.stock > 0 && "⚠️ "}
                                             {loc.stock}
                                         </span>
+                                        {((loc.ng_stock || 0) > 0 || (loc.quarantine_stock || 0) > 0 || (loc.hold_stock || 0) > 0) && (
+                                            <div className="flex flex-wrap justify-center gap-1 mt-0.5">
+                                                {(loc.ng_stock || 0) > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-red-50 text-red-600 border border-red-200 text-[9px] font-black">
+                                                        NG: {loc.ng_stock}
+                                                    </span>
+                                                )}
+                                                {(loc.quarantine_stock || 0) > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-orange-50 text-orange-600 border border-orange-200 text-[9px] font-black">
+                                                        Quar: {loc.quarantine_stock}
+                                                    </span>
+                                                )}
+                                                {(loc.hold_stock || 0) > 0 && (
+                                                    <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[9px] font-black">
+                                                        Hold: {loc.hold_stock}
+                                                    </span>
+                                                )}
+                                            </div>
+                                        )}
                                         {isGudangView && (loc.min_qty > 0 || loc.max_qty > 0) && (
                                             <span className="text-[9px] text-gray-400 font-bold uppercase mt-0.5 tracking-wider">
                                                 Min: {loc.min_qty} | Max: {loc.max_qty}
@@ -754,7 +878,46 @@ export default function ProductsPage() {
                       {p.product_unit}
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-center text-sm font-black text-gray-800">
-                      {p.product_quantity || 0}
+                      <span>{p.product_quantity || 0}</span>
+                    </td>
+                    <td
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setDetailInitialFocusNg(true);
+                        setSelectedDetailProduct(p);
+                        setIsDetailModalOpen(true);
+                      }}
+                      title="Klik untuk melihat distribusi gudang & detail Stock NG"
+                      className="px-6 py-4 whitespace-nowrap text-center bg-red-50/15 hover:bg-red-50/60 transition-colors cursor-pointer"
+                    >
+                      {(() => {
+                        const ngQty = Number(p.total_ng_qty || 0);
+                        const quarQty = Number(p.total_quarantine_qty || 0);
+                        const holdQty = Number(p.total_hold_qty || 0);
+                        const totalNonOk = ngQty + quarQty + holdQty;
+                        if (totalNonOk <= 0) {
+                          return <span className="text-sm font-bold text-gray-300">0</span>;
+                        }
+                        return (
+                          <div className="flex flex-col items-center gap-0.5">
+                            <span className="px-2.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200 text-xs font-black">
+                              {totalNonOk.toLocaleString("id-ID")}
+                            </span>
+                            {(quarQty > 0 || holdQty > 0) && (
+                              <span className="text-[9px] font-bold text-red-500">
+                                {ngQty > 0 ? `NG:${ngQty}` : ""}
+                                {quarQty > 0 ? ` Q:${quarQty}` : ""}
+                                {holdQty > 0 ? ` H:${holdQty}` : ""}
+                              </span>
+                            )}
+                            {Number(p.ng_value || 0) > 0 && (
+                              <span className="text-[9px] font-bold text-gray-500">
+                                Rp {Math.round(Number(p.ng_value)).toLocaleString("id-ID")}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </td>
                     {can("create_products") && (
                       <>
@@ -793,6 +956,18 @@ export default function ProductsPage() {
                             Mandatory
                           </span>
                         ) : null}
+
+                        {p.status && p.status !== "Approved" ? (
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-bold uppercase tracking-wider border ${
+                              p.status === "Rejected"
+                                ? "bg-red-50 text-red-600 border-red-200"
+                                : "bg-amber-50 text-amber-700 border-amber-200"
+                            }`}
+                          >
+                            {p.status}
+                          </span>
+                        ) : null}
                       </div>
                     </td>
                     <td className="px-6 py-4 whitespace-nowrap text-right">
@@ -820,7 +995,7 @@ export default function ProductsPage() {
               ) : (
                 <tr>
                   <td
-                    colSpan={10 + visibleWarehouses.length}
+                    colSpan={11 + visibleWarehouses.length}
                     className="px-6 py-20 text-center text-gray-400 font-bold italic border-b border-gray-50"
                   >
                     No products found.
@@ -935,11 +1110,22 @@ export default function ProductsPage() {
         onClose={() => {
           setIsDetailModalOpen(false);
           setSelectedDetailProduct(null);
+          setDetailInitialFocusNg(false);
         }}
         product={selectedDetailProduct}
+        initialFocusNg={detailInitialFocusNg}
+        onOpenNgManager={(prodId) => {
+          setIsDetailModalOpen(false);
+          setSelectedDetailProduct(null);
+          setDetailInitialFocusNg(false);
+          setNgFilterProductId(prodId);
+          setNgModalTab("ng_queue");
+          setIsNgModalOpen(true);
+        }}
         onEdit={(prod) => {
           setIsDetailModalOpen(false);
           setSelectedDetailProduct(null);
+          setDetailInitialFocusNg(false);
           handleEdit(prod);
         }}
       />
@@ -958,6 +1144,21 @@ export default function ProductsPage() {
           fetchStats();
         }}
         productToEdit={selectedProduct}
+      />
+
+      {/* Integrated NG, Crusher & Material Valuation Modal */}
+      <NgCrusherInventoryModal
+        isOpen={isNgModalOpen}
+        onClose={() => {
+          setIsNgModalOpen(false);
+          setNgFilterProductId(null);
+        }}
+        initialTab={ngModalTab}
+        filterProductId={ngFilterProductId}
+        onUpdated={() => {
+          fetchProducts(page);
+          fetchNgOverview();
+        }}
       />
 
       {/* Status Confirmation Modal */}

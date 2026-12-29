@@ -8,6 +8,7 @@ router.post('/', auth, productController.createProduct);
 router.get('/stats', auth, productController.getProductsStats);
 router.get('/stats-items', auth, productController.getProductsStatsItems);
 router.get('/stock-stats', auth, productController.getStockStats);
+router.get('/ng-crusher-overview', auth, productController.getNgCrusherOverview);
 router.get('/form-data', auth, productController.getProductsFormData);
 router.get('/:id', auth, productController.getProductDetail);
 router.put('/:id', auth, productController.updateProduct);

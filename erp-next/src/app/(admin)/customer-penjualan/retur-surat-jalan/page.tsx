@@ -29,6 +29,9 @@ type ReturSuratJalan = {
   return_date: string;
   reason?: string;
   status: string;
+  is_ng_return?: boolean;
+  is_tukar_guling?: boolean;
+  auto_transfer_to_qc?: boolean;
   details: ReturDetail[];
 };
 
@@ -50,6 +53,9 @@ export default function ReturSuratJalanPage() {
     return_date: new Date().toISOString().split("T")[0],
     reason: "",
     status: "Draft",
+    is_ng_return: true,
+    is_tukar_guling: false,
+    auto_transfer_to_qc: true,
     details: []
   });
 
@@ -142,6 +148,9 @@ export default function ReturSuratJalanPage() {
       return_date: new Date().toISOString().split("T")[0],
       reason: "",
       status: "Draft",
+      is_ng_return: true,
+      is_tukar_guling: false,
+      auto_transfer_to_qc: true,
       details: []
     });
     setSelectedRetur(null);
@@ -206,8 +215,15 @@ export default function ReturSuratJalanPage() {
         await api.express.put(`/retur-surat-jalan/${selectedRetur.id}`, formData);
         showSuccess("Success", "Retur Surat Jalan berhasil diperbarui.");
       } else {
-        await api.express.post("/retur-surat-jalan", formData);
-        showSuccess("Success", "Retur Surat Jalan baru berhasil disimpan.");
+        const res = await api.express.post("/retur-surat-jalan", {
+          ...formData,
+          items: formData.details,
+          stock_condition: formData.is_ng_return ? "Quarantine" : "OK"
+        });
+        const repMsg = res.data?.replacement_sj_reference
+          ? ` SJ Tukar Guling: ${res.data.replacement_sj_reference}.`
+          : "";
+        showSuccess("Success", `Retur Surat Jalan baru berhasil disimpan.${repMsg}`);
       }
       setIsModalOpen(false);
       fetchData(page);
@@ -376,6 +392,40 @@ export default function ReturSuratJalanPage() {
                   onChange={(e) => setFormData({ ...formData, reason: e.target.value })}
                 />
               </div>
+
+              {!selectedRetur?.id && (
+                <div className="p-4 bg-orange-50/50 border border-orange-100 rounded-2xl flex flex-wrap gap-4 text-xs font-bold">
+                  <label className="flex items-center gap-2 text-red-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!!formData.is_ng_return}
+                      onChange={(e) => setFormData({ ...formData, is_ng_return: e.target.checked })}
+                      className="rounded text-red-600"
+                    />
+                    <span>Retur karena NG (Masuk Karantina WHFG & Tiket Claim)</span>
+                  </label>
+                  <label className="flex items-center gap-2 text-blue-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={!!formData.is_tukar_guling}
+                      onChange={(e) => setFormData({ ...formData, is_tukar_guling: e.target.checked })}
+                      className="rounded text-blue-600"
+                    />
+                    <span>Tukar Guling (Kirim Pengganti dari WHFG OK)</span>
+                  </label>
+                  {formData.is_ng_return && (
+                    <label className="flex items-center gap-2 text-purple-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={!!formData.auto_transfer_to_qc}
+                        onChange={(e) => setFormData({ ...formData, auto_transfer_to_qc: e.target.checked })}
+                        className="rounded text-purple-600"
+                      />
+                      <span>Transfer WHFG → Quality (Cek NG Total / Repair)</span>
+                    </label>
+                  )}
+                </div>
+              )}
 
               <div className="border-t border-gray-100 pt-6">
                 <div className="flex justify-between items-center mb-4">

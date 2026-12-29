@@ -8,8 +8,68 @@ const serialize = (data) => JSON.parse(JSON.stringify(data, (key, value) =>
 // ─── Machines CRUD ───────────────────────────────────────────────────────────
 exports.getMachines = async (req, res) => {
     try {
-        const [rows] = await db.execute("SELECT * FROM machines WHERE is_active = 1 ORDER BY CAST(SUBSTRING_INDEX(code, '-', -1) AS UNSIGNED) ASC");
-        return res.json({ success: true, data: serialize(rows) });
+        const [rows] = await db.execute(`
+            SELECT m.*,
+                   COALESCE(pp_agg.plan_count, 0) as oee_plan_count,
+                   COALESCE(pp_agg.total_target_qty, 0) as oee_target_qty,
+                   COALESCE(pp_agg.total_actual_qty, 0) as oee_actual_qty,
+                   COALESCE(po_agg.total_qty_ok, 0) as oee_qty_ok,
+                   COALESCE(po_agg.total_qty_ng, 0) as oee_qty_ng
+            FROM machines m
+            LEFT JOIN (
+                SELECT machine_id,
+                       COUNT(*) as plan_count,
+                       SUM(COALESCE(target_qty, 0)) as total_target_qty,
+                       SUM(COALESCE(actual_qty, 0)) as total_actual_qty
+                FROM planning_produksi
+                WHERE LOWER(COALESCE(status, '')) NOT IN ('cancelled', 'rejected')
+                GROUP BY machine_id
+            ) pp_agg ON (pp_agg.machine_id = m.code OR pp_agg.machine_id = CAST(m.id AS CHAR))
+            LEFT JOIN (
+                SELECT pp.machine_id,
+                       SUM(COALESCE(po.qty_ok, 0)) as total_qty_ok,
+                       SUM(COALESCE(po.qty_ng, 0)) as total_qty_ng
+                FROM production_outputs po
+                JOIN planning_produksi pp ON po.pro_id = pp.id
+                GROUP BY pp.machine_id
+            ) po_agg ON (po_agg.machine_id = m.code OR po_agg.machine_id = CAST(m.id AS CHAR))
+            WHERE m.is_active = 1
+            ORDER BY CAST(SUBSTRING_INDEX(m.code, '-', -1) AS UNSIGNED) ASC
+        `);
+
+        const enriched = rows.map(m => {
+            const targetQty = Number(m.oee_target_qty || 0);
+            const actualQty = Number(m.oee_actual_qty || 0);
+            const qtyOk = Number(m.oee_qty_ok || 0);
+            const qtyNg = Number(m.oee_qty_ng || 0);
+            const totalOutput = qtyOk + qtyNg;
+            const planCount = Number(m.oee_plan_count || 0);
+
+            if (planCount === 0 || targetQty <= 0) {
+                return {
+                    ...m,
+                    oee: null,
+                    oee_availability: null,
+                    oee_performance: null,
+                    oee_quality: null
+                };
+            }
+
+            const availability = m.status === 'Maintenance' ? 0 : 100;
+            const performance = Math.min(100, Number(((actualQty / targetQty) * 100).toFixed(1)));
+            const quality = totalOutput > 0 ? Number(((qtyOk / totalOutput) * 100).toFixed(1)) : 100;
+            const oee = Number(((availability / 100) * (performance / 100) * (quality / 100) * 100).toFixed(1));
+
+            return {
+                ...m,
+                oee,
+                oee_availability: availability,
+                oee_performance: performance,
+                oee_quality: quality
+            };
+        });
+
+        return res.json({ success: true, data: serialize(enriched) });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -70,12 +130,15 @@ exports.createMachine = async (req, res) => {
 
 exports.updateMachine = async (req, res) => {
     const { id } = req.params;
-    const { code, name, type, line, capacity, status, leader_group, standard_mp, is_active } = req.body;
+    const { code, name, type, line, capacity, status, leader_group, standard_mp, is_active, mold_ids, molds } = req.body;
+    const conn = await db.getConnection();
+    await conn.beginTransaction();
     try {
         if (!code || !name || !type) {
+            await conn.rollback();
             return res.status(400).json({ success: false, message: 'Code, name, and type are required' });
         }
-        await db.execute(
+        await conn.execute(
             `UPDATE machines SET code = ?, name = ?, type = ?, line = ?, capacity = ?, status = ?, leader_group = ?, standard_mp = ?, is_active = ?, updated_at = NOW() 
              WHERE id = ?`,
             [
@@ -85,15 +148,61 @@ exports.updateMachine = async (req, res) => {
                 line || null,
                 capacity || null,
                 status || 'Idle',
-                leader_group || null,
+                leader_group !== undefined ? (leader_group || null) : null,
                 standard_mp || 1,
                 is_active !== undefined ? (is_active ? 1 : 0) : 1,
                 id
             ]
         );
+
+        // Full mold + UPH + cavity + product sync when editing machine
+        if (Array.isArray(molds)) {
+            await conn.execute('DELETE FROM machine_mold_uph WHERE machine_id = ?', [id]);
+            for (const item of molds) {
+                const mId = Number(item.mold_id);
+                if (!mId) continue;
+                const pId = item.product_id ? Number(item.product_id) : null;
+                const uphVal = Number(item.uph || 0);
+                const cavVal = Number(item.cavity || 4);
+                const isPrim = item.is_primary ? 1 : 0;
+                await conn.execute(
+                    `INSERT INTO machine_mold_uph (machine_id, mold_id, product_id, uph, cavity, is_primary, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, NOW())
+                     ON DUPLICATE KEY UPDATE uph = VALUES(uph), cavity = VALUES(cavity), is_primary = VALUES(is_primary), updated_at = NOW()`,
+                    [id, mId, pId, uphVal, cavVal, isPrim]
+                );
+            }
+        } else if (Array.isArray(mold_ids)) {
+            const desiredIds = mold_ids.map(m => Number(m)).filter(Boolean);
+            const [existingRows] = await conn.execute('SELECT mold_id FROM machine_mold_uph WHERE machine_id = ?', [id]);
+            const existingIds = new Set(existingRows.map(r => Number(r.mold_id)));
+
+            // Remove deselected molds
+            for (const oldMoldId of existingIds) {
+                if (!desiredIds.includes(oldMoldId)) {
+                    await conn.execute('DELETE FROM machine_mold_uph WHERE machine_id = ? AND mold_id = ?', [id, oldMoldId]);
+                }
+            }
+            // Add newly selected molds preserving existing UPH/cavity rows
+            for (const newMoldId of desiredIds) {
+                if (!existingIds.has(newMoldId)) {
+                    const [pRows] = await conn.execute('SELECT product_id FROM mold_products WHERE mold_id = ? LIMIT 1', [newMoldId]);
+                    const defaultProdId = pRows.length > 0 ? pRows[0].product_id : null;
+                    await conn.execute(
+                        'INSERT IGNORE INTO machine_mold_uph (machine_id, mold_id, product_id, uph, cavity, is_primary) VALUES (?, ?, ?, 120, 4, 1)',
+                        [id, newMoldId, defaultProdId]
+                    );
+                }
+            }
+        }
+
+        await conn.commit();
         return res.json({ success: true, message: 'Machine updated successfully' });
     } catch (error) {
+        await conn.rollback();
         res.status(500).json({ success: false, message: error.message });
+    } finally {
+        conn.release();
     }
 };
 
@@ -358,7 +467,7 @@ exports.getMachineCategories = async (req, res) => {
         await ensureCategoryTable();
         const [rows] = await db.execute(`
             SELECT mc.*, 
-                   (SELECT COUNT(*) FROM machines m WHERE UPPER(m.type) = UPPER(mc.name) AND m.is_active = 1) as machine_count
+                   (SELECT COUNT(*) FROM machines m WHERE UPPER(m.type COLLATE utf8mb4_unicode_ci) = UPPER(mc.name COLLATE utf8mb4_unicode_ci) AND m.is_active = 1) as machine_count
             FROM machine_categories mc 
             WHERE mc.is_active = 1 
             ORDER BY mc.name ASC
@@ -449,15 +558,76 @@ const ensureProductionLineTable = async () => {
 exports.getProductionLines = async (req, res) => {
     try {
         await ensureProductionLineTable();
-        const [rows] = await db.execute('SELECT * FROM production_lines WHERE is_active = 1 ORDER BY name ASC');
-        return res.json({ success: true, data: serialize(rows) });
+        const [lines] = await db.execute('SELECT * FROM production_lines WHERE is_active = 1 ORDER BY name ASC');
+        const [machines] = await db.execute('SELECT id, code, name, type, line, capacity, status, standard_mp FROM machines WHERE is_active = 1 ORDER BY code ASC');
+        const [bomStats] = await db.execute(`
+            SELECT routing_work_center,
+                   COUNT(*) as bom_count,
+                   AVG(COALESCE(labor_cost, 0)) as avg_labor_cost,
+                   AVG(COALESCE(overhead_cost, 0)) as avg_overhead_cost
+            FROM boms
+            GROUP BY routing_work_center
+        `).catch(() => [[]]);
+
+        const enriched = lines.map(line => {
+            const lineNameLower = String(line.name || '').trim().toLowerCase();
+            const lineMachines = machines.filter(m => {
+                const ml = String(m.line || '').trim().toLowerCase();
+                return ml === lineNameLower || ml.includes(lineNameLower) || (lineNameLower === 'produksi' && !ml);
+            });
+            const categories = Array.from(new Set(lineMachines.map(m => m.type).filter(Boolean)));
+            const runningCount = lineMachines.filter(m => m.status === 'Running').length;
+            const idleCount = lineMachines.filter(m => m.status === 'Idle').length;
+            const maintenanceCount = lineMachines.filter(m => m.status === 'Maintenance').length;
+            const totalStdMp = lineMachines.reduce((sum, m) => sum + Number(m.standard_mp || 1), 0);
+            const matchedBoms = bomStats.filter(b => {
+                const rwc = String(b.routing_work_center || '').trim().toLowerCase();
+                return rwc && (rwc === lineNameLower || rwc.includes(lineNameLower));
+            });
+            const bomCount = matchedBoms.reduce((sum, b) => sum + Number(b.bom_count || 0), 0);
+            const avgBomLabor = matchedBoms.length > 0
+                ? matchedBoms.reduce((s, b) => s + Number(b.avg_labor_cost || 0), 0) / matchedBoms.length
+                : 0;
+            const avgBomOverhead = matchedBoms.length > 0
+                ? matchedBoms.reduce((s, b) => s + Number(b.avg_overhead_cost || 0), 0) / matchedBoms.length
+                : 0;
+
+            return {
+                ...line,
+                labor_rate: Number(line.labor_rate || 0),
+                overhead_rate: Number(line.overhead_rate || 0),
+                machine_count: lineMachines.length,
+                running_count: runningCount,
+                idle_count: idleCount,
+                maintenance_count: maintenanceCount,
+                total_std_mp: totalStdMp,
+                categories,
+                machines: lineMachines,
+                bom_count: bomCount,
+                bom_avg_labor_cost: Number(avgBomLabor.toFixed(2)),
+                bom_avg_overhead_cost: Number(avgBomOverhead.toFixed(2))
+            };
+        });
+
+        // Include unassigned machines count metadata via header/fallback check
+        const assignedIds = new Set(enriched.flatMap(l => l.machines.map(m => m.id)));
+        const unassignedMachines = machines.filter(m => !assignedIds.has(m.id));
+        if (unassignedMachines.length > 0 && enriched.length === 1) {
+            // Surface warning info on summary while keeping strict line mapping
+        }
+
+        return res.json({
+            success: true,
+            data: serialize(enriched),
+            unassigned_machines: serialize(unassignedMachines)
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
 };
 
 exports.createProductionLine = async (req, res) => {
-    const { code, name, description } = req.body;
+    const { code, name, description, labor_rate, overhead_rate } = req.body;
     try {
         await ensureProductionLineTable();
         if (!name) {
@@ -465,10 +635,29 @@ exports.createProductionLine = async (req, res) => {
         }
         const generatedCode = code ? code.toUpperCase().trim() : `LINE-${name.toUpperCase().replace(/\s+/g, '-').slice(0, 8)}`;
         const [result] = await db.execute(
-            'INSERT INTO production_lines (code, name, description, is_active) VALUES (?, ?, ?, 1)',
-            [generatedCode, name.trim(), description || null]
+            'INSERT INTO production_lines (code, name, description, labor_rate, overhead_rate, is_active) VALUES (?, ?, ?, ?, ?, 1)',
+            [generatedCode, name.trim(), description || null, Number(labor_rate || 0), Number(overhead_rate || 0)]
         );
-        return res.status(201).json({ success: true, message: 'Production line created successfully', id: result.insertId });
+        return res.status(201).json({ success: true, message: 'Work Center created successfully', id: result.insertId });
+    } catch (error) {
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.updateProductionLine = async (req, res) => {
+    const { id } = req.params;
+    const { code, name, description, labor_rate, overhead_rate } = req.body;
+    try {
+        await ensureProductionLineTable();
+        if (!name) {
+            return res.status(400).json({ success: false, message: 'Name is required' });
+        }
+        const generatedCode = code ? code.toUpperCase().trim() : `LINE-${name.toUpperCase().replace(/\s+/g, '-').slice(0, 8)}`;
+        await db.execute(
+            'UPDATE production_lines SET code = ?, name = ?, description = ?, labor_rate = ?, overhead_rate = ?, updated_at = NOW() WHERE id = ?',
+            [generatedCode, name.trim(), description || null, Number(labor_rate || 0), Number(overhead_rate || 0), id]
+        );
+        return res.json({ success: true, message: 'Work Center updated successfully' });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }

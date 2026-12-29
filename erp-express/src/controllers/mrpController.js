@@ -77,14 +77,109 @@ async function generatePRReference(connection, departmentId, type = 'PR') {
     return `${prefix}${String(sequence).padStart(4, '0')}`;
 }
 
+const getWarehouseIdsByRole = async (connection) => {
+    const [whRows] = await connection.execute('SELECT id, short_name, code FROM warehouses');
+    let incomingId = 1;
+    let prodId = 2;
+    let prepId = null;
+    for (const w of whRows) {
+        const sn = String(w.short_name || '').toUpperCase();
+        const cd = String(w.code || '');
+        if (sn === 'MATKOM' || cd === '001') incomingId = Number(w.id);
+        else if (sn === 'PROD' || cd === '002') prodId = Number(w.id);
+        else if (sn === 'PREP' || cd === '006') prepId = Number(w.id);
+    }
+    return { incomingId, prodId, prepId };
+};
+
+/**
+ * Compute FREE usable ('OK') stock for MRP without disturbing active WO / MPP reservations:
+ * - Only counts stock_condition = 'OK' (excludes NG / Hold / Quarantine).
+ * - When a specific warehouse is filtered, only reads that warehouse (no fallback to global product_quantity).
+ * - Subtracts active WO / MPP commitments using EXISTS (so multi-MPP WOs are never double-counted):
+ *     * Incoming (MATKOM): unissued commitment = SUM(GREATEST(0, qty_required - qty_issued))
+ *     * PREP / PROD: already-issued commitment = SUM(qty_issued)
+ *     * All Warehouses: freeIncoming + freePrepProd + okOtherWarehouses
+ */
+const getAvailableFreeStockForMrp = async (connection, productId, filterWarehouseId, whIds) => {
+    const { incomingId, prodId, prepId } = whIds;
+    const targetWh = filterWarehouseId && filterWarehouseId !== 'all' && String(filterWarehouseId).trim() !== ''
+        ? Number(filterWarehouseId)
+        : null;
+
+    const [wsRows] = await connection.execute(
+        `SELECT warehouse_id, COALESCE(SUM(qty_stock), 0) as ok_qty
+         FROM warehouse_stocks
+         WHERE product_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'
+         GROUP BY warehouse_id`,
+        [productId]
+    );
+    const stockByWh = new Map();
+    for (const r of wsRows) {
+        stockByWh.set(Number(r.warehouse_id), Number(r.ok_qty || 0));
+    }
+
+    const [woRows] = await connection.execute(
+        `SELECT COALESCE(SUM(GREATEST(0, wom.qty_required - wom.qty_issued)), 0) as unissued_qty,
+                COALESCE(SUM(wom.qty_issued), 0) as issued_qty
+         FROM work_order_materials wom
+         JOIN work_orders wo ON wom.work_order_id = wo.id
+         WHERE wom.product_id = ?
+           AND (
+               LOWER(COALESCE(wo.status, '')) NOT IN ('completed', 'selesai', 'cancelled', 'rejected')
+               OR EXISTS (
+                   SELECT 1 FROM planning_produksi pro
+                   WHERE pro.wo_id = wo.id
+                     AND LOWER(COALESCE(pro.status, '')) NOT IN ('completed', 'selesai', 'cancelled', 'rejected')
+               )
+           )`,
+        [productId]
+    );
+    const unissuedReserved = Number(woRows[0]?.unissued_qty || 0);
+    const issuedReserved = Number(woRows[0]?.issued_qty || 0);
+
+    const okIncoming = stockByWh.get(incomingId) || 0;
+    const okPrep = prepId ? (stockByWh.get(prepId) || 0) : 0;
+    const okProd = stockByWh.get(prodId) || 0;
+
+    if (targetWh !== null) {
+        const rawWhOk = stockByWh.get(targetWh) || 0;
+        if (targetWh === incomingId) {
+            return { freeStock: Math.max(0, rawWhOk - unissuedReserved), rawOk: rawWhOk, reserved: unissuedReserved };
+        }
+        if (targetWh === prodId || (prepId && targetWh === prepId)) {
+            return { freeStock: Math.max(0, rawWhOk - issuedReserved), rawOk: rawWhOk, reserved: issuedReserved };
+        }
+        return { freeStock: Math.max(0, rawWhOk), rawOk: rawWhOk, reserved: 0 };
+    }
+
+    // All warehouses: protect unissued WO/MPP stock in Incoming and issued stock in PREP/PROD
+    const freeIncoming = Math.max(0, okIncoming - unissuedReserved);
+    const freePrepProd = Math.max(0, (okPrep + okProd) - issuedReserved);
+    let okOther = 0;
+    for (const [whId, qty] of stockByWh.entries()) {
+        if (whId !== incomingId && whId !== prodId && whId !== prepId) {
+            okOther += qty;
+        }
+    }
+    return {
+        freeStock: Math.max(0, freeIncoming + freePrepProd + okOther),
+        rawOk: okIncoming + okPrep + okProd + okOther,
+        reserved: unissuedReserved + issuedReserved
+    };
+};
+
 exports.getMRPs = async (req, res) => {
     try {
-        const { search } = req.query;
+        const { search, warehouse_id } = req.query;
+        const { incomingId } = await getWarehouseIdsByRole(db);
         let query = `
             SELECT mrp.*, 
                    cp.no_po_customer, cp.reference as po_reference,
                    f.reference as forecast_reference,
-                   COALESCE(w.name, 'Gudang Material') as warehouse_name,
+                   COALESCE(w.name, 'Semua Gudang') as warehouse_name,
+                   ? as incoming_warehouse_id,
+                   'Gudang Material (Incoming / MATKOM)' as incoming_warehouse_name,
                    COALESCE(c1.customer_name, c2.customer_name, '-') as customer_name
             FROM mrps mrp
             LEFT JOIN customer_po cp ON mrp.po_customer_id = cp.id
@@ -93,10 +188,18 @@ exports.getMRPs = async (req, res) => {
             LEFT JOIN customers c2 ON f.customer_id = c2.id
             LEFT JOIN warehouses w ON COALESCE(mrp.warehouse_id, f.warehouse_id) = w.id
         `;
-        let params = [];
+        let params = [incomingId];
+        const conditions = [];
         if (search) {
-            query += ' WHERE mrp.reference_code LIKE ? OR cp.no_po_customer LIKE ? OR f.reference LIKE ? OR mrp.planner_name LIKE ?';
+            conditions.push('(mrp.reference_code LIKE ? OR cp.no_po_customer LIKE ? OR f.reference LIKE ? OR mrp.planner_name LIKE ?)');
             params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
+        }
+        if (warehouse_id && warehouse_id !== 'all') {
+            conditions.push('COALESCE(mrp.warehouse_id, f.warehouse_id) = ?');
+            params.push(Number(warehouse_id));
+        }
+        if (conditions.length > 0) {
+            query += ' WHERE ' + conditions.join(' AND ');
         }
         query += ' ORDER BY mrp.id DESC';
         const [rows] = await db.query(query, params);
@@ -109,11 +212,14 @@ exports.getMRPs = async (req, res) => {
 exports.getMRPDetail = async (req, res) => {
     try {
         const { id } = req.params;
+        const { incomingId } = await getWarehouseIdsByRole(db);
         const [mrpRows] = await db.execute(`
             SELECT mrp.*, 
                    cp.no_po_customer, cp.reference as po_reference,
                    f.reference as forecast_reference,
-                   COALESCE(w.name, 'Gudang Material') as warehouse_name,
+                   COALESCE(w.name, 'Semua Gudang') as warehouse_name,
+                   ? as incoming_warehouse_id,
+                   'Gudang Material (Incoming / MATKOM)' as incoming_warehouse_name,
                    COALESCE(c1.customer_name, c2.customer_name, '-') as customer_name
             FROM mrps mrp
             LEFT JOIN customer_po cp ON mrp.po_customer_id = cp.id
@@ -121,7 +227,7 @@ exports.getMRPDetail = async (req, res) => {
             LEFT JOIN customers c1 ON cp.customer_id = c1.id
             LEFT JOIN customers c2 ON f.customer_id = c2.id
             LEFT JOIN warehouses w ON COALESCE(mrp.warehouse_id, f.warehouse_id) = w.id
-            WHERE mrp.id = ?`, [id]);
+            WHERE mrp.id = ?`, [incomingId, id]);
         
         if (mrpRows.length === 0) return res.status(404).json({ message: 'MRP not found' });
         const mrp = mrpRows[0];
@@ -130,6 +236,19 @@ exports.getMRPDetail = async (req, res) => {
         const [details] = await db.execute(`
             SELECT md.*, 
                    p.product_name, p.product_code, p.product_unit, p.supplier_id as default_supplier_id,
+                   COALESCE(
+                       NULLIF((
+                           SELECT ps.pcs_per_pack
+                           FROM product_suppliers ps
+                           WHERE ps.product_id = md.product_id
+                             AND ps.supplier_id = COALESCE(md.supplier_id, p.supplier_id)
+                           LIMIT 1
+                       ), 0),
+                       NULLIF(p.pcs_per_pack, 0),
+                       1
+                   ) as pcs_per_pack,
+                   p.std_packaging_qty,
+                   p.std_packaging_unit,
                    COALESCE(NULLIF(md.unit_price, 0), p.product_price, 0) as product_price,
                    COALESCE(md.supplier_id, p.supplier_id) as final_supplier_id,
                    s.supplier_name, s.supplier_code
@@ -475,22 +594,10 @@ exports.generateMRP = async (req, res) => {
                 }
                 const stockStdToUse = safetyQty;
 
-                // Actual stock (STO / Physical Warehouse Stock) - Always query live actual stock
-                let stockQuery = 'SELECT COALESCE(SUM(qty_stock), 0) as current_stock FROM warehouse_stocks WHERE product_id = ?';
-                const stockParams = [productId];
-                if (warehouse_id) {
-                    stockQuery += ' AND warehouse_id = ?';
-                    stockParams.push(warehouse_id);
-                }
-                const [stockInfo] = await connection.execute(stockQuery, stockParams);
-                let liveStock = stockInfo.length > 0 ? Number(stockInfo[0].current_stock || 0) : 0;
-                if (liveStock === 0) {
-                    const [prodStock] = await connection.execute('SELECT product_quantity FROM products WHERE id = ?', [productId]);
-                    if (prodStock.length > 0) {
-                        liveStock = Number(prodStock[0].product_quantity || 0);
-                    }
-                }
-                const stoToUse = liveStock;
+                // Actual free OK stock (excludes NG/Hold/Quarantine AND active WO/MPP commitments)
+                const whIds = await getWarehouseIdsByRole(connection);
+                const stockCalc = await getAvailableFreeStockForMrp(connection, productId, warehouse_id, whIds);
+                const stoToUse = stockCalc.freeStock;
 
                 // On-Order Qty (Pending PR/PO)
                 const [orderInfo] = await connection.execute(
@@ -646,22 +753,10 @@ exports.generateMRP = async (req, res) => {
                 }
                 const stockStdToUse = safetyQty;
 
-                // Actual stock (STO / Physical Warehouse Stock)
-                let stockQuery = 'SELECT COALESCE(SUM(qty_stock), 0) as current_stock FROM warehouse_stocks WHERE product_id = ?';
-                const stockParams = [productId];
-                if (warehouse_id) {
-                    stockQuery += ' AND warehouse_id = ?';
-                    stockParams.push(warehouse_id);
-                }
-                const [stockInfo] = await connection.execute(stockQuery, stockParams);
-                let liveStock = stockInfo.length > 0 ? Number(stockInfo[0].current_stock || 0) : 0;
-                if (liveStock === 0) {
-                    const [prodStock] = await connection.execute('SELECT product_quantity FROM products WHERE id = ?', [productId]);
-                    if (prodStock.length > 0) {
-                        liveStock = Number(prodStock[0].product_quantity || 0);
-                    }
-                }
-                const stoToUse = liveStock;
+                // Actual free OK stock (excludes NG/Hold/Quarantine AND active WO/MPP commitments)
+                const whIds = await getWarehouseIdsByRole(connection);
+                const stockCalc = await getAvailableFreeStockForMrp(connection, productId, warehouse_id, whIds);
+                const stoToUse = stockCalc.freeStock;
 
                 // On-Order Qty
                 const [orderInfo] = await connection.execute(
@@ -1024,7 +1119,7 @@ exports.releaseMRPToPR = async (req, res) => {
                 ) VALUES (CURDATE(), ?, ?, ?, ?, ?, ?, 0, ?, 'Pending', ?, ?, 0, 0, 0, 0, ?, ?, 'Unpaid', 'mrp', NOW(), NOW())`,
                 [
                     reference, ppicDeptId, supIdNum, supName, prTotal, prTotal, prTotal,
-                    userId, `Auto PR generated from MRP: ${mrp.reference_code}`,
+                    userId, `Auto PR generated from MRP: ${mrp.reference_code} | Tujuan Stok Masuk: Gudang Incoming (MATKOM)`,
                     masterBudgetId, prTotal
                 ]
             );
@@ -1721,7 +1816,7 @@ exports.bulkReleaseMRPToPR = async (req, res) => {
                     ) VALUES (CURDATE(), ?, ?, ?, ?, 0, ?, 'Pending', ?, ?, 0, 0, 0, 0, ?, ?, 'Unpaid', 'mrp', NOW(), NOW())`,
                     [
                         reference, ppicDeptId, prTotal, prTotal, prTotal,
-                        userId, `Auto PR generated from MRP: ${mrp.reference_code}`,
+                        userId, `Auto PR generated from MRP: ${mrp.reference_code} | Tujuan Stok Masuk: Gudang Incoming (MATKOM)`,
                         masterBudgetId, prTotal
                     ]
                 );

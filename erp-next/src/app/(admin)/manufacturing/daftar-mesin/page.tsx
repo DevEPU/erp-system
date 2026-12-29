@@ -43,7 +43,15 @@ interface Machine {
   status: string;
   leader_group?: string;
   standard_mp?: number;
-  oee?: number;
+  oee?: number | null;
+  oee_availability?: number | null;
+  oee_performance?: number | null;
+  oee_quality?: number | null;
+  oee_plan_count?: number;
+  oee_target_qty?: number;
+  oee_actual_qty?: number;
+  oee_qty_ok?: number;
+  oee_qty_ng?: number;
 }
 
 interface Plan {
@@ -113,7 +121,7 @@ export default function DaftarMesinPage() {
   const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
 
   // Category states
-  const [categories, setCategories] = useState<string[]>(["Injection", "CNC", "Assembly"]);
+  const [categories, setCategories] = useState<string[]>(["Injection"]);
   const [isAddCatModalOpen, setIsAddCatModalOpen] = useState(false);
   const [newCatName, setNewCatName] = useState("");
 
@@ -127,13 +135,6 @@ export default function DaftarMesinPage() {
   const [isManageLinesOpen, setIsManageLinesOpen] = useState(false);
   const [newLineName, setNewLineName] = useState("");
 
-  // Leader Groups states
-  const [leaderGroups, setLeaderGroups] = useState<any[]>([
-    { id: 1, name: 'Asep' },
-    { id: 2, name: 'Sarmadi' },
-    { id: 3, name: 'Yusuf' }
-  ]);
-
   // Modal Pop-Up states for View and Edit
   const [isViewModalOpen, setIsViewModalOpen] = useState(false);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
@@ -146,8 +147,18 @@ export default function DaftarMesinPage() {
   const [editLine, setEditLine] = useState("Line Injection 1");
   const [editCapacity, setEditCapacity] = useState("100 Pcs/Jam");
   const [editStatus, setEditStatus] = useState("Running");
-  const [editLeaderGroup, setEditLeaderGroup] = useState("");
   const [editStandardMp, setEditStandardMp] = useState(1);
+  const [editMoldIds, setEditMoldIds] = useState<number[]>([]);
+  const [editMoldConfigs, setEditMoldConfigs] = useState<{
+    [moldId: number]: {
+      uph: string;
+      cavity: string;
+      isPrimary: boolean;
+      productIds: number[];
+    }
+  }>({});
+  const [editMoldLoading, setEditMoldLoading] = useState(false);
+  const [editMoldSearch, setEditMoldSearch] = useState("");
 
   const handleAddCategory = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -240,7 +251,7 @@ export default function DaftarMesinPage() {
   };
 
 
-  const handleOpenEditModal = (machine: Machine) => {
+  const handleOpenEditModal = async (machine: Machine) => {
     setEditingMachine(machine);
     setEditCode(machine.code);
     setEditName(machine.name);
@@ -248,25 +259,92 @@ export default function DaftarMesinPage() {
     setEditLine(machine.line || "Line Injection 1");
     setEditCapacity(machine.capacity || "100 Pcs/Jam");
     setEditStatus(machine.status || "Running");
-    setEditLeaderGroup(machine.leader_group || "Asep");
     setEditStandardMp(machine.standard_mp || 1);
+    setEditMoldIds([]);
+    setEditMoldConfigs({});
+    setEditMoldSearch("");
+    setEditMoldLoading(true);
     setIsEditModalOpen(true);
+
+    try {
+      const res = await api.express.get(`/manufacturing/machines/${machine.id}/molds`).catch(() => null);
+      if (res && res.data && res.data.success && Array.isArray(res.data.data)) {
+        const rows = res.data.data;
+        const uniqueMoldIds = Array.from(
+          new Set<number>(rows.map((m: any) => Number(m.mold_id)).filter(Boolean))
+        );
+        const cfgMap: {
+          [moldId: number]: { uph: string; cavity: string; isPrimary: boolean; productIds: number[] }
+        } = {};
+        for (const r of rows) {
+          const mId = Number(r.mold_id);
+          if (!mId) continue;
+          if (!cfgMap[mId]) {
+            cfgMap[mId] = {
+              uph: String(r.uph ?? 0),
+              cavity: String(r.cavity ?? 4),
+              isPrimary: Number(r.is_primary) === 1,
+              productIds: []
+            };
+          }
+          if (r.product_id && !cfgMap[mId].productIds.includes(Number(r.product_id))) {
+            cfgMap[mId].productIds.push(Number(r.product_id));
+          }
+          if (Number(r.is_primary) === 1) {
+            cfgMap[mId].isPrimary = true;
+          }
+        }
+        setEditMoldIds(uniqueMoldIds);
+        setEditMoldConfigs(cfgMap);
+      }
+    } catch (err) {
+      console.error("Error loading machine molds for edit:", err);
+    } finally {
+      setEditMoldLoading(false);
+    }
   };
 
   const handleUpdateMachineSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!editingMachine) return;
     try {
+      const primaryMoldId = editMoldIds.find(id => editMoldConfigs[id]?.isPrimary);
+      const primaryUph = primaryMoldId ? Number(editMoldConfigs[primaryMoldId]?.uph || 0) : 0;
+      const capacityVal = primaryUph > 0 ? `${primaryUph} Pcs/Jam` : editCapacity;
+
+      const moldsPayload = editMoldIds.flatMap(id => {
+        const config = editMoldConfigs[id] || { uph: "0", cavity: "4", isPrimary: false, productIds: [] };
+        const selectedProds = config.productIds || [];
+        if (selectedProds.length === 0) {
+          return [{
+            mold_id: id,
+            product_id: null as number | null,
+            uph: Number(config.uph || 0),
+            cavity: Number(config.cavity || 4),
+            is_primary: config.isPrimary ? 1 : 0
+          }];
+        }
+        return selectedProds.map(prodId => ({
+          mold_id: id,
+          product_id: prodId as number | null,
+          uph: Number(config.uph || 0),
+          cavity: Number(config.cavity || 4),
+          is_primary: config.isPrimary ? 1 : 0
+        }));
+      });
+
       const payload = {
         code: editCode.toUpperCase().trim(),
         name: editName.trim(),
         type: editType,
         line: editLine,
-        capacity: editCapacity,
+        capacity: capacityVal,
         status: editStatus,
-        leader_group: editLeaderGroup || null,
+        leader_group: editingMachine.leader_group ?? null,
         standard_mp: Number(editStandardMp) || 1,
-        is_active: 1
+        is_active: 1,
+        mold_ids: editMoldIds,
+        molds: moldsPayload
       };
 
       const res = await api.express.put(`/manufacturing/machines/${editingMachine.id}`, payload);
@@ -316,7 +394,6 @@ export default function DaftarMesinPage() {
   const [newType, setNewType] = useState("Injection");
   const [newLine, setNewLine] = useState("");
   const [newCapacity, setNewCapacity] = useState("100 Pcs/Jam");
-  const [newLeaderGroup, setNewLeaderGroup] = useState("Asep");
   const [newStandardMp, setNewStandardMp] = useState(1);
   const [newSelectedMoldIds, setNewSelectedMoldIds] = useState<number[]>([]);
   
@@ -498,7 +575,7 @@ export default function DaftarMesinPage() {
       line: newLine,
       capacity: capacityVal,
       status: "Idle",
-      leader_group: newLeaderGroup || null,
+      leader_group: null,
       standard_mp: Number(newStandardMp) || 1,
       molds: newSelectedMoldIds.flatMap(id => {
         const config = moldConfigs[id];
@@ -634,11 +711,14 @@ export default function DaftarMesinPage() {
     return matchesSearch && matchesType && matchesStatus;
   });
 
-  // KPI calculations
+  // KPI calculations (OEE riil dari backend planning_produksi & production_outputs)
   const totalCount = machines.length;
   const runningCount = machines.filter(m => m.status === "Running").length;
   const maintCount = machines.filter(m => m.status === "Maintenance").length;
-  const avgOee = 84.5; // simulated default OEE
+  const machinesWithOee = machines.filter(m => m.oee !== null && m.oee !== undefined);
+  const avgOee = machinesWithOee.length > 0
+    ? Number((machinesWithOee.reduce((sum, m) => sum + Number(m.oee || 0), 0) / machinesWithOee.length).toFixed(1))
+    : 0;
 
   // Generate Timeline Dates
   const getTimelineDates = () => {
@@ -793,15 +873,18 @@ export default function DaftarMesinPage() {
           </div>
           <div className="space-y-2">
             <div className="flex justify-between items-baseline">
-              <h3 className="text-3xl font-black text-gray-950">{avgOee}%</h3>
+              <h3 className="text-3xl font-black text-gray-950">{machinesWithOee.length > 0 ? `${avgOee}%` : "-"}</h3>
               <span className="text-xs text-emerald-600 font-black">Target: 85%</span>
             </div>
             <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
               <div
-                className={`h-full transition-all duration-500 bg-emerald-500`}
-                style={{ width: `${avgOee}%` }}
+                className={`h-full transition-all duration-500 ${avgOee >= 85 ? "bg-emerald-500" : avgOee >= 60 ? "bg-amber-500" : "bg-rose-500"}`}
+                style={{ width: `${Math.min(100, avgOee)}%` }}
               />
             </div>
+            <p className="text-[10px] text-gray-400 font-semibold">
+              Dari {machinesWithOee.length} mesin berdata MPP &amp; Realisasi
+            </p>
           </div>
         </div>
       </div>
@@ -938,7 +1021,17 @@ export default function DaftarMesinPage() {
                     <div className="flex items-center gap-3">
                       <div>
                         <span className="text-[8px] font-black text-gray-400 uppercase tracking-widest">OEE Rate</span>
-                        <p className="font-black text-sm mt-0.5 text-emerald-600">84%</p>
+                        <p className={`font-black text-sm mt-0.5 ${
+                          machine.oee === null || machine.oee === undefined
+                            ? "text-gray-400"
+                            : machine.oee >= 85
+                              ? "text-emerald-600"
+                              : machine.oee >= 60
+                                ? "text-amber-600"
+                                : "text-rose-600"
+                        }`}>
+                          {machine.oee !== null && machine.oee !== undefined ? `${machine.oee}%` : "-"}
+                        </p>
                       </div>
                       <div className="h-6 w-px bg-gray-100" />
                       <div>
@@ -1369,28 +1462,216 @@ export default function DaftarMesinPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Group Leader</label>
+              <div className="space-y-2">
+                <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Standar Manpower (MP)</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={editStandardMp}
+                  onChange={(e) => setEditStandardMp(Number(e.target.value) || 1)}
+                  className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
+                />
+                <p className="text-[10px] text-gray-400 font-medium">
+                  Jika &ge; 2 MP, saat membuat MPP sistem otomatis menyediakan pilihan beberapa operator sesuai jumlah MP.
+                </p>
+              </div>
+
+              <div className="space-y-3 pt-4 border-t border-gray-100">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1.5">
+                    <Layers size={14} className="text-blue-500" />
+                    <h4 className="text-xs font-black text-gray-800 uppercase tracking-wider">Mold yang Terpasang / Kompatibel</h4>
+                  </div>
+                  <span className="px-2.5 py-0.5 bg-blue-50 text-blue-700 rounded-full text-[10px] font-black">
+                    {editMoldIds.length} Mold dipilih
+                  </span>
+                </div>
+
+                <div className="relative">
+                  <Search className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" size={14} />
                   <input
                     type="text"
-                    placeholder="Contoh: Asep / Sarmadi / Yusuf"
-                    value={editLeaderGroup}
-                    onChange={(e) => setEditLeaderGroup(e.target.value)}
-                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
+                    placeholder="Cari kode atau nama mold..."
+                    value={editMoldSearch}
+                    onChange={(e) => setEditMoldSearch(e.target.value)}
+                    className="w-full pl-9 pr-3 py-2.5 bg-gray-50 border border-gray-100 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white transition-all"
                   />
                 </div>
 
-                <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Standar Manpower (MP)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={editStandardMp}
-                    onChange={(e) => setEditStandardMp(Number(e.target.value) || 1)}
-                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
-                  />
-                </div>
+                {editMoldLoading ? (
+                  <div className="text-center py-6 text-xs text-gray-400 font-bold uppercase animate-pulse">
+                    Memuat daftar mold terpasang...
+                  </div>
+                ) : (
+                  <div className="max-h-48 overflow-y-auto border border-gray-100 rounded-2xl bg-gray-50/50 p-2 space-y-1">
+                    {allMolds
+                      .filter(m =>
+                        !editMoldSearch.trim() ||
+                        m.code.toLowerCase().includes(editMoldSearch.toLowerCase()) ||
+                        m.name.toLowerCase().includes(editMoldSearch.toLowerCase())
+                      )
+                      .sort((a, b) => {
+                        const aSel = editMoldIds.includes(a.id) ? 0 : 1;
+                        const bSel = editMoldIds.includes(b.id) ? 0 : 1;
+                        if (aSel !== bSel) return aSel - bSel;
+                        return a.code.localeCompare(b.code);
+                      })
+                      .map(m => {
+                        const checked = editMoldIds.includes(m.id);
+                        return (
+                          <label
+                            key={m.id}
+                            className={`flex items-start gap-2.5 p-2.5 rounded-xl cursor-pointer transition-all select-none ${
+                              checked ? "bg-blue-50 border border-blue-200" : "bg-white hover:bg-gray-50 border border-transparent"
+                            }`}
+                          >
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => {
+                                if (checked) {
+                                  setEditMoldIds(prev => prev.filter(id => id !== m.id));
+                                } else {
+                                  setEditMoldIds(prev => [...prev, m.id]);
+                                  setEditMoldConfigs(prev => {
+                                    if (prev[m.id]) return prev;
+                                    const pIds = m.product_ids ? String(m.product_ids).split(',').map(Number).filter(Boolean) : [];
+                                    return {
+                                      ...prev,
+                                      [m.id]: {
+                                        uph: "0",
+                                        cavity: "4",
+                                        isPrimary: editMoldIds.length === 0,
+                                        productIds: pIds
+                                      }
+                                    };
+                                  });
+                                }
+                              }}
+                              className="w-4 h-4 text-blue-600 border-gray-300 rounded mt-0.5 cursor-pointer"
+                            />
+                            <div className="text-xs leading-tight flex-1">
+                              <p className="font-black text-gray-800">{m.code}</p>
+                              <p className="text-[11px] font-semibold text-gray-500">{m.name}</p>
+                            </div>
+                            {checked && (
+                              <span className="px-2 py-0.5 bg-blue-100 text-blue-700 rounded-md text-[9px] font-black uppercase">
+                                Dipilih
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })}
+                    {allMolds.filter(m =>
+                      !editMoldSearch.trim() ||
+                      m.code.toLowerCase().includes(editMoldSearch.toLowerCase()) ||
+                      m.name.toLowerCase().includes(editMoldSearch.toLowerCase())
+                    ).length === 0 && (
+                      <p className="text-center py-4 text-xs text-gray-400 italic">Tidak ada mold yang cocok.</p>
+                    )}
+                  </div>
+                )}
+
+                {/* Per-Mold UPH, Cavity, Primary & Product Config Cards */}
+                {!editMoldLoading && editMoldIds.length > 0 && (
+                  <div className="space-y-3 max-h-72 overflow-y-auto mt-2 pr-1 border border-blue-100 p-4 bg-blue-50/30 rounded-2xl">
+                    <p className="text-[10px] font-black text-gray-500 uppercase tracking-widest pb-1 border-b border-blue-100">
+                      Konfigurasi Mold &amp; UPH ({editMoldIds.length} Mold)
+                    </p>
+                    {editMoldIds.map(id => {
+                      const m = allMolds.find(x => x.id === id);
+                      if (!m) return null;
+                      const config = editMoldConfigs[id] || { uph: "0", cavity: "4", isPrimary: false, productIds: [] };
+                      const moldProductIds = m.product_ids ? String(m.product_ids).split(',').map(Number).filter(Boolean) : [];
+                      const linkedProducts = allFinishedGoods.filter(p => moldProductIds.includes(p.id) || config.productIds.includes(p.id));
+
+                      return (
+                        <div key={id} className="bg-white p-4 rounded-2xl border border-gray-200 shadow-sm space-y-3 text-left">
+                          <div className="flex justify-between items-center pb-2 border-b border-gray-100">
+                            <span className="text-xs font-black text-emerald-600 uppercase tracking-wider">[{m.code}] {m.name}</span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1">
+                              <label className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Unit Per Hour (UPH)</label>
+                              <input
+                                type="number"
+                                min="0"
+                                value={config.uph}
+                                onChange={(e) => setEditMoldConfigs(prev => ({
+                                  ...prev,
+                                  [id]: { ...(prev[id] || config), uph: e.target.value }
+                                }))}
+                                className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white h-9"
+                              />
+                            </div>
+                            <div className="space-y-1">
+                              <label className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Jumlah Cavity</label>
+                              <input
+                                type="number"
+                                min="1"
+                                value={config.cavity}
+                                onChange={(e) => setEditMoldConfigs(prev => ({
+                                  ...prev,
+                                  [id]: { ...(prev[id] || config), cavity: e.target.value }
+                                }))}
+                                className="w-full px-3 py-2 bg-gray-50 border border-gray-200 rounded-xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white h-9"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2">
+                            <input
+                              type="checkbox"
+                              id={`editChkPrimary-${id}`}
+                              checked={config.isPrimary}
+                              onChange={(e) => setEditMoldConfigs(prev => ({
+                                ...prev,
+                                [id]: { ...(prev[id] || config), isPrimary: e.target.checked }
+                              }))}
+                              className="w-4 h-4 text-emerald-600 border-gray-300 rounded cursor-pointer"
+                            />
+                            <label htmlFor={`editChkPrimary-${id}`} className="text-[11px] text-gray-600 font-bold select-none cursor-pointer">
+                              Jadikan sebagai Mold Utama untuk mesin ini
+                            </label>
+                          </div>
+
+                          <div className="space-y-1.5 pt-2 border-t border-gray-100">
+                            <label className="text-[9px] font-black text-gray-400 uppercase tracking-widest">Produk yang Diproduksi dengan Mold ini:</label>
+                            {linkedProducts.length === 0 ? (
+                              <p className="text-[10px] text-gray-400 italic">Belum ada produk yang dipetakan untuk mold ini.</p>
+                            ) : (
+                              <div className="grid grid-cols-1 gap-1.5 max-h-24 overflow-y-auto pr-1">
+                                {linkedProducts.map((prod: any) => {
+                                  const isChecked = config.productIds.includes(prod.id);
+                                  return (
+                                    <label key={prod.id} className="flex items-start gap-2 cursor-pointer text-[11px] text-gray-600 font-semibold select-none">
+                                      <input
+                                        type="checkbox"
+                                        checked={isChecked}
+                                        onChange={() => {
+                                          setEditMoldConfigs(prev => {
+                                            const curr = prev[id] || config;
+                                            const newPids = curr.productIds.includes(prod.id)
+                                              ? curr.productIds.filter(x => x !== prod.id)
+                                              : [...curr.productIds, prod.id];
+                                            return { ...prev, [id]: { ...curr, productIds: newPids } };
+                                          });
+                                        }}
+                                        className="w-3.5 h-3.5 text-emerald-600 border-gray-300 rounded mt-0.5"
+                                      />
+                                      <span>[{prod.product_code || "TANPA KODE"}] {prod.product_name}</span>
+                                    </label>
+                                  );
+                                })}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="flex justify-end gap-3 pt-6 border-t border-gray-100">
@@ -1704,28 +1985,18 @@ export default function DaftarMesinPage() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-2 gap-4">
-                <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Group Leader</label>
-                  <input
-                    type="text"
-                    placeholder="Contoh: Asep / Sarmadi / Yusuf"
-                    value={newLeaderGroup}
-                    onChange={(e) => setNewLeaderGroup(e.target.value)}
-                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
-                  />
-                </div>
-
-                <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Standar Manpower (MP)</label>
-                  <input
-                    type="number"
-                    min="1"
-                    value={newStandardMp}
-                    onChange={(e) => setNewStandardMp(Number(e.target.value) || 1)}
-                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
-                  />
-                </div>
+              <div className="space-y-2">
+                <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Standar Manpower (MP)</label>
+                <input
+                  type="number"
+                  min="1"
+                  value={newStandardMp}
+                  onChange={(e) => setNewStandardMp(Number(e.target.value) || 1)}
+                  className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
+                />
+                <p className="text-[10px] text-gray-400 font-medium">
+                  Jika &ge; 2 MP, penjadwalan MPP akan menampilkan beberapa pilihan operator sesuai standar MP mesin ini.
+                </p>
               </div>
 
 

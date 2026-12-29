@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const stockService = require('../services/stockService');
 
 // Utility function for BigInt serialization and Date formatting
 const serialize = (data) => {
@@ -249,36 +250,33 @@ exports.createGoodsReceipt = async (req, res) => {
                          }
                      }
 
-                     // Update or Insert warehouse_stocks (MATKOM is warehouse_id = 1)
-                     const [wsRows] = await connection.execute(
-                         'SELECT id, qty_stock, hpp FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = 1 AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))',
-                         [item.product_id, finalSupplierId, finalSupplierId]
-                     );
+                    // Update warehouse_stocks (MATKOM is warehouse_id = 1) using condition-aware stockService
+                    const recCond = item.stock_condition || 'OK';
+                    await stockService.adjustWarehouseStock(connection, {
+                        productId: item.product_id,
+                        warehouseId: 1,
+                        qty: Number(item.qty_received || 0),
+                        condition: recCond,
+                        supplierId: finalSupplierId,
+                        hpp: unitPrice
+                    });
 
-                     if (wsRows.length > 0) {
-                         const qtyOld = Number(wsRows[0].qty_stock || 0);
-                         const hppOld = Number(wsRows[0].hpp || 0);
-                         const qtyNew = Number(item.qty_received || 0);
-                         let hppNew = hppOld;
-                         if (qtyOld + qtyNew > 0) {
-                             hppNew = (qtyOld * hppOld + qtyNew * unitPrice) / (qtyOld + qtyNew);
-                         }
-                         await connection.execute(
-                             'UPDATE warehouse_stocks SET qty_stock = qty_stock + ?, hpp = ?, updated_at = NOW() WHERE id = ?',
-                             [item.qty_received, hppNew, wsRows[0].id]
-                         );
-                     } else {
-                         await connection.execute(
-                             'INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, hpp, created_at, updated_at) VALUES (?, 1, ?, ?, ?, NOW(), NOW())',
-                             [item.product_id, finalSupplierId, item.qty_received, unitPrice]
-                         );
-                     }
-
-                     // Update global product quantity
-                     await connection.execute(
-                         'UPDATE products SET product_quantity = product_quantity + ? WHERE id = ?',
-                         [item.qty_received, item.product_id]
-                     );
+                    if ((recCond === 'NG' || recCond === 'Quarantine') && Number(item.qty_received || 0) > 0) {
+                        await stockService.createLinkedNgRecord(connection, {
+                            productId: item.product_id,
+                            warehouseId: 1,
+                            qty: Number(item.qty_received || 0),
+                            condition: recCond,
+                            sourceType: 'Vendor_Claim',
+                            sourceId: grId,
+                            actionTaken: 'Returned_To_Vendor',
+                            reason: `Temuan ${recCond} saat Penerimaan Barang (${reference})`,
+                            processedBy: req.user?.name || 'Staff Gudang',
+                            userId: req.user?.id || 1,
+                            supplierId: finalSupplierId,
+                            addStockToWarehouse: false
+                        });
+                    }
                  }
              }
          }
@@ -317,17 +315,14 @@ exports.createGoodsReceipt = async (req, res) => {
 
                  const finalSupplierId = suppliersForProduct.length > 0 ? supplier_id : null;
 
-                 // Decrease warehouse_stocks (MATKOM is warehouse_id = 1)
-                 await connection.execute(
-                     'UPDATE warehouse_stocks SET qty_stock = GREATEST(0, qty_stock - ?), updated_at = NOW() WHERE product_id = ? AND warehouse_id = 1 AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))',
-                     [item.qty_received, item.product_id, finalSupplierId, finalSupplierId]
-                 );
-
-                 // Decrease global product quantity
-                 await connection.execute(
-                     'UPDATE products SET product_quantity = GREATEST(0, product_quantity - ?) WHERE id = ?',
-                     [item.qty_received, item.product_id]
-                 );
+                 // Decrease warehouse_stocks (MATKOM is warehouse_id = 1) and sync locations & global qty
+                 await stockService.adjustWarehouseStock(connection, {
+                     productId: item.product_id,
+                     warehouseId: 1,
+                     qty: -Number(item.qty_received || 0),
+                     condition: 'OK',
+                     supplierId: finalSupplierId
+                 });
              }
          }
  

@@ -24,6 +24,9 @@ router.post('/from-production', auth, ngDisposalController.createFromProduction)
 // Create from customer claim
 router.post('/from-claim', auth, ngDisposalController.createFromClaim);
 
+// Create from warehouse NG stock (QC return / general warehouse NG)
+router.post('/from-warehouse', auth, ngDisposalController.createFromWarehouseNg);
+
 // Process disposal (crusher complete / disposal confirm)
 router.post('/:id/process', auth, ngDisposalController.processDisposal);
 

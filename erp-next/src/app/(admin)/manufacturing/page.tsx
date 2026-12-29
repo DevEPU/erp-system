@@ -28,14 +28,14 @@ import {
 
 // Initial stats state template
 const initialStats = [
-  { label: "Total Item Produk", value: "...", icon: "Boxes", color: "from-orange-500 to-amber-600", path: "/master-data/products" },
-  { label: "Bahan Baku (SKU)", value: "...", icon: "FlaskConical", color: "from-cyan-500 to-blue-600", path: "/master-data/products" },
-  { label: "Produk ber-BOM", value: "...", icon: "GitBranch", color: "from-indigo-500 to-violet-600", path: "/manufacturing/bom" },
-  { label: "PO Bahan Baku Aktif", value: "...", icon: "ClipboardList", color: "from-amber-500 to-orange-600", path: "/supplier-pembelian/purchase-order" },
-  { label: "Penerimaan Bulan Ini", value: "...", icon: "PackageCheck", color: "from-emerald-500 to-teal-600", path: "/supplier-pembelian/penerimaan-barang" },
+  { label: "Work Order Aktif", value: "...", icon: "Wrench", color: "from-orange-500 to-amber-600", path: "/manufacturing/work-order" },
+  { label: "Menunggu QC Gate", value: "...", icon: "FlaskConical", color: "from-cyan-500 to-blue-600", path: "/manufacturing/qc-gate" },
+  { label: "NG Belum Selesai", value: "...", icon: "AlertTriangle", color: "from-rose-500 to-red-600", path: "/manufacturing/ng-disposal" },
+  { label: "Hasil FG OK (Bln Ini)", value: "...", icon: "PackageCheck", color: "from-emerald-500 to-teal-600", path: "/manufacturing/dashboard-transaksi" },
+  { label: "Total Crusher (Kg)", value: "...", icon: "Boxes", color: "from-amber-500 to-orange-600", path: "/persediaan-barang/penerimaan-crusher" },
   { label: "Stok Bahan Hampir Habis", value: "...", icon: "AlertTriangle", color: "from-red-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
-  { label: "Pengeluaran Material", value: "...", icon: "Wallet", color: "from-purple-500 to-pink-600", path: "/persediaan-barang/stok-keluar" },
-  { label: "Supplier Aktif", value: "...", icon: "UsersRound", color: "from-blue-500 to-indigo-600", path: "/supplier-pembelian/suppliers" },
+  { label: "Belanja Material (PO)", value: "...", icon: "Wallet", color: "from-purple-500 to-pink-600", path: "/persediaan-barang/realisasi-bahan-baku" },
+  { label: "PO Bahan Aktif / BOM", value: "...", icon: "GitBranch", color: "from-indigo-500 to-violet-600", path: "/manufacturing/bom" },
 ];
 
 export default function ManufacturingDashboard() {
@@ -50,14 +50,14 @@ export default function ManufacturingDashboard() {
         const data = res.data;
 
         setStats([
-          { label: "Total Item Produk", value: data.total_products.toString(), icon: "Boxes", color: "from-orange-500 to-amber-600", path: "/master-data/products" },
-          { label: "Bahan Baku (SKU)", value: data.raw_materials.toString(), icon: "FlaskConical", color: "from-cyan-500 to-blue-600", path: "/master-data/products" },
-          { label: "Produk ber-BOM", value: data.bom_products.toString(), icon: "GitBranch", color: "from-indigo-500 to-violet-600", path: "/manufacturing/bom" },
-          { label: "PO Bahan Baku Aktif", value: data.open_pos.toString(), icon: "ClipboardList", color: "from-amber-500 to-orange-600", path: "/supplier-pembelian/purchase-order" },
-          { label: "Penerimaan Bulan Ini", value: data.gr_this_month.toString(), icon: "PackageCheck", color: "from-emerald-500 to-teal-600", path: "/supplier-pembelian/penerimaan-barang" },
-          { label: "Stok Bahan Hampir Habis", value: data.low_stock_materials.toString(), icon: "AlertTriangle", color: "from-red-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
-          { label: "Pengeluaran Material", value: `Rp ${Number(data.material_spend || 0).toLocaleString("id-ID")}`, icon: "Wallet", color: "from-purple-500 to-pink-600", path: "/persediaan-barang/stok-keluar" },
-          { label: "Supplier Aktif", value: data.active_suppliers.toString(), icon: "UsersRound", color: "from-blue-500 to-indigo-600", path: "/supplier-pembelian/suppliers" },
+          { label: "Work Order Aktif", value: Number(data.active_wos || 0).toLocaleString("id-ID"), icon: "Wrench", color: "from-orange-500 to-amber-600", path: "/manufacturing/work-order" },
+          { label: "Menunggu QC Gate", value: Number(data.qc_gate_pending || 0).toLocaleString("id-ID"), icon: "FlaskConical", color: "from-cyan-500 to-blue-600", path: "/manufacturing/qc-gate" },
+          { label: `NG Open (${Number(data.ng_this_month || 0).toLocaleString("id-ID")} Bln Ini)`, value: Number(data.ng_disposal_pending || 0).toLocaleString("id-ID"), icon: "AlertTriangle", color: "from-rose-500 to-red-600", path: "/manufacturing/ng-disposal" },
+          { label: "FG OK (Bulan Ini)", value: `${Number(data.fg_ok_this_month || 0).toLocaleString("id-ID")} Pcs`, icon: "PackageCheck", color: "from-emerald-500 to-teal-600", path: "/manufacturing/dashboard-transaksi" },
+          { label: "Hasil Crusher Regrind", value: `${Number(data.crusher_total_kg || 0).toLocaleString("id-ID")} Kg`, icon: "Boxes", color: "from-amber-500 to-orange-600", path: "/persediaan-barang/penerimaan-crusher" },
+          { label: "Stok Bahan Hampir Habis", value: Number(data.low_stock_materials || 0).toLocaleString("id-ID"), icon: "AlertTriangle", color: "from-red-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
+          { label: "Belanja Material (PO)", value: `Rp ${Number(data.material_spend || 0).toLocaleString("id-ID")}`, icon: "Wallet", color: "from-purple-500 to-pink-600", path: "/persediaan-barang/realisasi-bahan-baku" },
+          { label: "PO Aktif / BOM", value: `${Number(data.open_pos || 0)} PO • ${Number(data.bom_products || 0)} BOM`, icon: "GitBranch", color: "from-indigo-500 to-violet-600", path: "/manufacturing/bom" },
         ]);
       } catch (err) {
         console.error("Failed to fetch manufacturing stats", err);
@@ -105,15 +105,24 @@ export default function ManufacturingDashboard() {
               <p className="text-gray-500 font-medium mt-1">Manajemen produksi, BOM, dan pengendalian bahan baku.</p>
             </div>
           </div>
-          <button
-            onClick={() => router.push("/manufacturing/work-order")}
-            className="group/btn relative px-8 py-4 bg-gray-900 text-white rounded-2xl font-bold flex items-center gap-3 overflow-hidden transition-all hover:bg-black hover:shadow-2xl active:scale-95"
-          >
-            <div className="absolute inset-0 bg-gradient-to-r from-orange-500 to-red-500 translate-x-[-100%] group-hover/btn:translate-x-0 transition-transform duration-500 opacity-20"></div>
-            <Wrench size={20} className="text-orange-400 group-hover/btn:animate-spin" />
-            <span className="relative">Work Order</span>
-            <Plus size={18} className="relative group-hover/btn:rotate-90 transition-transform" />
-          </button>
+          <div className="flex flex-wrap gap-3">
+            <button
+              onClick={() => router.push("/manufacturing/dashboard-transaksi")}
+              className="px-5 py-4 bg-orange-50 hover:bg-orange-100 text-orange-700 border border-orange-200 rounded-2xl font-bold flex items-center gap-2 transition-all active:scale-95 text-sm"
+            >
+              <BarChart3 size={18} />
+              <span>Dashboard Transaksi</span>
+            </button>
+            <button
+              onClick={() => router.push("/manufacturing/work-order")}
+              className="group/btn relative px-8 py-4 bg-gray-900 text-white rounded-2xl font-bold flex items-center gap-3 overflow-hidden transition-all hover:bg-black hover:shadow-2xl active:scale-95"
+            >
+              <div className="absolute inset-0 bg-gradient-to-r from-orange-500 to-red-500 translate-x-[-100%] group-hover/btn:translate-x-0 transition-transform duration-500 opacity-20"></div>
+              <Wrench size={20} className="text-orange-400 group-hover/btn:animate-spin" />
+              <span className="relative">Work Order</span>
+              <Plus size={18} className="relative group-hover/btn:rotate-90 transition-transform" />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -315,7 +324,9 @@ export default function ManufacturingDashboard() {
           </div>
           <div className="grid grid-cols-1 gap-3">
             {[
-              { label: "Daily Production Board", icon: <BarChart3 size={14} className="text-sky-500" />, path: "/manufacturing/daily-board" },
+              { label: "Daily Production Board", icon: <BarChart3 size={14} className="text-sky-500" />, path: "/manufacturing/dashboard-transaksi" },
+              { label: "QC Gate (WIP -> SFG -> FG)", icon: <FlaskConical size={14} className="text-teal-500" />, path: "/manufacturing/qc-gate" },
+              { label: "NG Disposal & Crusher", icon: <AlertTriangle size={14} className="text-rose-500" />, path: "/manufacturing/ng-disposal" },
               { label: "Rekap Rencana & Aktual", icon: <FileSpreadsheet size={14} className="text-indigo-500" />, path: "/reports/rekap-plan-prod" },
               { label: "Rekap NG / Reject", icon: <AlertTriangle size={14} className="text-red-500" />, path: "/reports/rekap-ng" },
               { label: "Control Stock WHFG", icon: <Boxes size={14} className="text-emerald-500" />, path: "/reports/control-stock-whfg" },

@@ -5,6 +5,7 @@ const auth = require('../middleware/auth');
 
 // Master Budgets (Direct)
 router.get('/approval-types', auth, approvalController.getApprovalTypes);
+router.get('/approval-types/menus', auth, approvalController.getApprovalMenuPresets);
 router.get('/approval-types/tables', auth, approvalController.getDatabaseTablesSchema);
 router.post('/approval-types', auth, approvalController.createApprovalType);
 router.put('/approval-types/:id', auth, approvalController.updateApprovalType);
@@ -23,6 +24,7 @@ router.post('/approval-requests/:id/reject', auth, approvalController.rejectRequ
 
 // Master Budgets (Approvals Prefix)
 router.get('/approvals/approval-types', auth, approvalController.getApprovalTypes);
+router.get('/approvals/approval-types/menus', auth, approvalController.getApprovalMenuPresets);
 router.get('/approvals/approval-types/tables', auth, approvalController.getDatabaseTablesSchema);
 router.post('/approvals/approval-types', auth, approvalController.createApprovalType);
 router.put('/approvals/approval-types/:id', auth, approvalController.updateApprovalType);

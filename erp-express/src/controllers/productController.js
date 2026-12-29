@@ -35,22 +35,8 @@ exports.getProducts = async (req, res) => {
         const { search, category_id, is_asset, filter_status, sort_key = 'id', sort_order = 'desc', page = 1, limit = 10, parent_only, warehouse_id, month } = req.query;
         const offset = (parseInt(page) - 1) * parseInt(limit);
 
-        let stockMultiplier = 1.0;
-        if (month && month !== 'all' && month !== 'undefined') {
-            const parts = month.split('-');
-            if (parts.length === 2) {
-                const yNum = parseInt(parts[0]);
-                const mNum = parseInt(parts[1]);
-                
-                const now = new Date();
-                const currentYear = now.getFullYear();
-                const currentMonth = now.getMonth() + 1;
-                
-                const monthDiff = (yNum - currentYear) * 12 + (mNum - currentMonth);
-                stockMultiplier = 1.0 + (monthDiff * 0.05);
-                stockMultiplier = Math.max(0.7, Math.min(1.3, stockMultiplier));
-            }
-        }
+        // Always return real-time actual stock (no artificial month multiplier distortion)
+        const stockMultiplier = 1.0;
 
         let query = "";
         let countQuery = "";
@@ -154,6 +140,7 @@ exports.getProducts = async (req, res) => {
                   p.min_qty as parent_min_qty,
                   p.max_qty as parent_max_qty,
                   p.product_price as parent_price,
+                  p.purchase_price as parent_purchase_price,
                   p.product_unit,
                   p.product_stock_alert,
                   p.product_order_tax,
@@ -164,6 +151,9 @@ exports.getProducts = async (req, res) => {
                   p.supplier_id as parent_supplier_id,
                   p.part_number as parent_part_number,
                   p.tax_item_code as parent_tax_item_code,
+                  p.std_packaging_qty,
+                  p.std_packaging_unit,
+                  p.status,
                   
                   c.category_name,
                   
@@ -305,8 +295,12 @@ exports.getProducts = async (req, res) => {
                     const wsItemsForWh = warehouseStocks.filter(
                         ws => String(ws.product_id) === String(r.id) && String(ws.warehouse_id) === String(w.id)
                     );
-                    const accumulatedStock = Math.round(wsItemsForWh.reduce((sum, s) => sum + Number(s.qty_stock), 0) * stockMultiplier);
-                    const hpp = wsItemsForWh.length > 0 ? Number(wsItemsForWh[0].hpp || 0) : 0;
+                    const okStock = wsItemsForWh.filter(s => (s.stock_condition || 'OK') === 'OK').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const ngStock = wsItemsForWh.filter(s => s.stock_condition === 'NG').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const holdStock = wsItemsForWh.filter(s => s.stock_condition === 'Hold').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const quarantineStock = wsItemsForWh.filter(s => s.stock_condition === 'Quarantine').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const hppRow = wsItemsForWh.find(s => Number(s.hpp || 0) > 0);
+                    const hpp = hppRow ? Number(hppRow.hpp || 0) : 0;
                     return {
                         id: loc?.id || 0,
                         product_id: r.id,
@@ -317,11 +311,19 @@ exports.getProducts = async (req, res) => {
                         aisle: loc?.aisle || "",
                         min_qty: Number(loc?.min_qty || 0),
                         max_qty: Number(loc?.max_qty || 0),
-                        stock: accumulatedStock,
+                        stock: okStock,
+                        ng_stock: ngStock,
+                        hold_stock: holdStock,
+                        quarantine_stock: quarantineStock,
+                        conditions: { ok: okStock, ng: ngStock, hold: holdStock, quarantine: quarantineStock },
                         hpp: hpp
                     };
                 });
                 const totalQty = mergedLocations.reduce((sum, loc) => sum + loc.stock, 0);
+                const totalNgQty = mergedLocations.reduce((sum, loc) => sum + loc.ng_stock, 0);
+                const totalHoldQty = mergedLocations.reduce((sum, loc) => sum + loc.hold_stock, 0);
+                const totalQuarantineQty = mergedLocations.reduce((sum, loc) => sum + loc.quarantine_stock, 0);
+                const unitCost = Number(r.buy_price_l1 || r.parent_purchase_price || r.purchase_price || r.parent_price || r.product_price || 0);
 
                 expandedRows.push({
                     id: r.id,
@@ -334,6 +336,11 @@ exports.getProducts = async (req, res) => {
                     product_code: r.parent_code || r.product_code,
                     product_barcode_symbology: r.product_barcode_symbology,
                     product_quantity: totalQty,
+                    total_ng_qty: totalNgQty,
+                    total_hold_qty: totalHoldQty,
+                    total_quarantine_qty: totalQuarantineQty,
+                    actual_value: Math.round(totalQty * unitCost),
+                    ng_value: Math.round((totalNgQty + totalQuarantineQty + totalHoldQty) * unitCost),
                     min_qty: r.min_qty,
                     max_qty: r.max_qty,
                     product_price: Number(r.buy_price_l1 || r.parent_price || r.product_price || 0),
@@ -349,6 +356,9 @@ exports.getProducts = async (req, res) => {
                     supplier_id: r.parent_supplier_id,
                     part_number: r.parent_part_number,
                     tax_item_code: r.parent_tax_item_code,
+                    std_packaging_qty: Number(r.std_packaging_qty || 0),
+                    std_packaging_unit: r.std_packaging_unit || null,
+                    status: r.status || 'Approved',
                     category: {
                         id: r.category_id,
                         category_name: r.category_name
@@ -363,23 +373,34 @@ exports.getProducts = async (req, res) => {
                 );
                 const supplierLocations = warehouses.map(w => {
                     const wsList = wsForSupplier.filter(ws => String(ws.warehouse_id) === String(w.id));
-                    const wsExact = wsList.find(ws => String(ws.supplier_id) === String(r.ps_supplier_id));
-                    const ws = wsExact || wsList[0];
-                    const accumulatedStock = Math.round(wsList.reduce((sum, s) => sum + Number(s.qty_stock), 0) * stockMultiplier);
+                    const wsOkExact = wsList.find(ws => String(ws.supplier_id) === String(r.ps_supplier_id) && (ws.stock_condition || 'OK') === 'OK');
+                    const wsAny = wsOkExact || wsList[0];
+                    const okStock = wsList.filter(s => (s.stock_condition || 'OK') === 'OK').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const ngStock = wsList.filter(s => s.stock_condition === 'NG').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const holdStock = wsList.filter(s => s.stock_condition === 'Hold').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const quarantineStock = wsList.filter(s => s.stock_condition === 'Quarantine').reduce((sum, s) => sum + Number(s.qty_stock), 0);
                     return {
                         product_id: r.id,
                         warehouse_id: w.id,
                         warehouse_name: w.name,
                         warehouse_code: w.code,
                         warehouse_short_name: w.short_name,
-                        stock: accumulatedStock,
-                        hpp: ws ? Number(ws.hpp || 0) : 0,
+                        stock: okStock,
+                        ng_stock: ngStock,
+                        hold_stock: holdStock,
+                        quarantine_stock: quarantineStock,
+                        conditions: { ok: okStock, ng: ngStock, hold: holdStock, quarantine: quarantineStock },
+                        hpp: wsAny ? Number(wsAny.hpp || 0) : 0,
                         aisle: "",
                         min_qty: Number(r.ps_min_qty || 0),
                         max_qty: Number(r.ps_max_qty || 0)
                     };
                 });
                 const totalQty = supplierLocations.reduce((sum, loc) => sum + loc.stock, 0);
+                const totalNgQty = supplierLocations.reduce((sum, loc) => sum + loc.ng_stock, 0);
+                const totalHoldQty = supplierLocations.reduce((sum, loc) => sum + loc.hold_stock, 0);
+                const totalQuarantineQty = supplierLocations.reduce((sum, loc) => sum + loc.quarantine_stock, 0);
+                const supUnitCost = Number(r.ps_purchase_price || r.buy_price_l1 || r.parent_purchase_price || 0);
 
                 expandedRows.push({
                     id: r.id,
@@ -392,6 +413,11 @@ exports.getProducts = async (req, res) => {
                     product_code: r.ps_product_code || r.supplier_part_number || r.parent_code || r.product_code,
                     product_barcode_symbology: r.product_barcode_symbology,
                     product_quantity: totalQty,
+                    total_ng_qty: totalNgQty,
+                    total_hold_qty: totalHoldQty,
+                    total_quarantine_qty: totalQuarantineQty,
+                    actual_value: Math.round(totalQty * supUnitCost),
+                    ng_value: Math.round((totalNgQty + totalQuarantineQty + totalHoldQty) * supUnitCost),
                     min_qty: Number(r.ps_min_qty || 0),
                     max_qty: Number(r.ps_max_qty || 0),
                     product_price: Number(r.ps_purchase_price || 0),
@@ -407,6 +433,9 @@ exports.getProducts = async (req, res) => {
                     supplier_id: r.ps_supplier_id,
                     part_number: r.supplier_part_number || r.parent_part_number,
                     tax_item_code: r.ps_tax_item_code || r.parent_tax_item_code,
+                    std_packaging_qty: Number(r.std_packaging_qty || 0),
+                    std_packaging_unit: r.std_packaging_unit || null,
+                    status: r.status || 'Approved',
                     supplier: {
                         id: r.ps_supplier_id,
                         supplier_name: r.supplier_name,
@@ -622,8 +651,9 @@ exports.getProductDetail = async (req, res) => {
         // Fetch Units
         const [units] = await db.execute('SELECT * FROM product_units WHERE product_id = ? ORDER BY level ASC', [id]);
         
-        // Fetch Locations
-        const [locations] = await db.execute('SELECT pl.*, w.name as warehouse_name, w.short_name as warehouse_short_name FROM product_locations pl LEFT JOIN warehouses w ON pl.warehouse_id = w.id WHERE pl.product_id = ?', [id]);
+        // Fetch Locations & Warehouses
+        const [warehouses] = await db.execute('SELECT id, name, code, short_name FROM warehouses ORDER BY id ASC');
+        const [locations] = await db.execute('SELECT pl.*, w.name as warehouse_name, w.code as warehouse_code, w.short_name as warehouse_short_name FROM product_locations pl LEFT JOIN warehouses w ON pl.warehouse_id = w.id WHERE pl.product_id = ?', [id]);
 
         // Fetch Mapping Suppliers
         const [productSuppliers] = await db.execute(`
@@ -633,46 +663,131 @@ exports.getProductDetail = async (req, res) => {
             WHERE ps.product_id = ?
         `, [id]);
 
-        // Fetch Warehouse Stocks
-        let stocksQuery = 'SELECT * FROM warehouse_stocks WHERE product_id = ?';
+        // Fetch Warehouse Stocks (include warehouse & supplier info for detailed NG inspection)
+        let stocksQuery = `
+            SELECT ws.*, w.name as warehouse_name, w.code as warehouse_code, w.short_name as warehouse_short_name,
+                   s.supplier_name, s.supplier_code
+            FROM warehouse_stocks ws
+            LEFT JOIN warehouses w ON ws.warehouse_id = w.id
+            LEFT JOIN suppliers s ON ws.supplier_id = s.id
+            WHERE ws.product_id = ?
+        `;
         let stocksParams = [id];
         if (supplier_id && supplier_id !== 'undefined' && supplier_id !== '') {
-            stocksQuery += ' AND supplier_id = ?';
+            stocksQuery += ' AND ws.supplier_id = ?';
             stocksParams.push(supplier_id);
         }
         const [warehouseStocks] = await db.execute(stocksQuery, stocksParams);
 
-        // Merge stocks into locations
-        const mergedLocations = locations.map(loc => {
+        const unitCost = Number(units[0]?.buy_price || product.purchase_price || product.product_price || 0);
+
+        // Merge stocks into locations across ALL warehouses present in product_locations OR warehouse_stocks
+        const whIds = [...new Set([
+            ...locations.map(l => String(l.warehouse_id)),
+            ...warehouseStocks.filter(ws => Number(ws.qty_stock || 0) !== 0).map(ws => String(ws.warehouse_id))
+        ])];
+
+        const mergedLocations = whIds.map(whIdStr => {
+            const loc = locations.find(l => String(l.warehouse_id) === whIdStr);
+            const wh = warehouses.find(w => String(w.id) === whIdStr);
             const wsItemsForWh = warehouseStocks.filter(
-                ws => String(ws.warehouse_id) === String(loc.warehouse_id)
+                ws => String(ws.warehouse_id) === whIdStr
             );
-            const accumulatedStock = wsItemsForWh.reduce((sum, s) => sum + Number(s.qty_stock), 0);
-            const hpp = wsItemsForWh.length > 0 ? Number(wsItemsForWh[0].hpp || 0) : 0;
+            const hppRow = wsItemsForWh.find(s => Number(s.hpp || 0) > 0);
+            const hpp = hppRow ? Number(hppRow.hpp || 0) : 0;
             const conditions = {
                 ok: wsItemsForWh.filter(s => (s.stock_condition || 'OK') === 'OK').reduce((sum, s) => sum + Number(s.qty_stock), 0),
                 ng: wsItemsForWh.filter(s => s.stock_condition === 'NG').reduce((sum, s) => sum + Number(s.qty_stock), 0),
                 hold: wsItemsForWh.filter(s => s.stock_condition === 'Hold').reduce((sum, s) => sum + Number(s.qty_stock), 0),
                 quarantine: wsItemsForWh.filter(s => s.stock_condition === 'Quarantine').reduce((sum, s) => sum + Number(s.qty_stock), 0),
             };
+            const ngItems = wsItemsForWh
+                .filter(s => (s.stock_condition || 'OK') !== 'OK' && Number(s.qty_stock || 0) > 0)
+                .map(s => {
+                    const rowCost = Number(s.hpp || unitCost || 0);
+                    return {
+                        ...s,
+                        qty_stock: Number(s.qty_stock || 0),
+                        unit_cost: rowCost,
+                        total_value: Math.round(Number(s.qty_stock || 0) * rowCost),
+                    };
+                });
+
             return {
-                ...loc,
-                stock: accumulatedStock,
+                id: loc?.id || 0,
+                product_id: Number(id),
+                warehouse_id: Number(whIdStr),
+                warehouse_name: loc?.warehouse_name || wh?.name || wsItemsForWh[0]?.warehouse_name || `Gudang #${whIdStr}`,
+                warehouse_code: loc?.warehouse_code || wh?.code || wsItemsForWh[0]?.warehouse_code || '',
+                warehouse_short_name: loc?.warehouse_short_name || wh?.short_name || wsItemsForWh[0]?.warehouse_short_name || wh?.code || '',
+                aisle: loc?.aisle || '',
+                min_qty: Number(loc?.min_qty || 0),
+                max_qty: Number(loc?.max_qty || 0),
+                stock: conditions.ok,
+                ng_stock: conditions.ng,
+                hold_stock: conditions.hold,
+                quarantine_stock: conditions.quarantine,
+                total_non_ok: conditions.ng + conditions.hold + conditions.quarantine,
+                ng_value: Math.round((conditions.ng + conditions.hold + conditions.quarantine) * (hpp || unitCost || 0)),
                 conditions,
+                ng_items: ngItems,
                 hpp: hpp
             };
         });
 
         const totalQty = mergedLocations.reduce((sum, loc) => sum + loc.stock, 0);
+        const totalNgQty = mergedLocations.reduce((sum, loc) => sum + loc.ng_stock, 0);
+        const totalHoldQty = mergedLocations.reduce((sum, loc) => sum + loc.hold_stock, 0);
+        const totalQuarantineQty = mergedLocations.reduce((sum, loc) => sum + loc.quarantine_stock, 0);
+
+        // Fetch NG & Crusher history where this product is either the NG source OR the Crusher output material
+        const [ngDisposals] = await db.execute(`
+            SELECT d.*, sw.name as source_warehouse_name, sw.short_name as source_warehouse_short,
+                   op.product_name as original_product_name, op.product_code as original_product_code, op.product_unit as original_product_unit,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit,
+                   wo.reference as wo_reference, u.name as processed_by_name
+            FROM ng_disposals d
+            LEFT JOIN warehouses sw ON d.source_warehouse_id = sw.id
+            LEFT JOIN products op ON d.product_id = op.id
+            LEFT JOIN products rp ON d.regrind_product_id = rp.id
+            LEFT JOIN work_orders wo ON d.work_order_id = wo.id
+            LEFT JOIN users u ON d.processed_by = u.id
+            WHERE d.product_id = ? OR d.regrind_product_id = ?
+            ORDER BY d.id DESC
+        `, [id, id]);
+
+        const [crusherLogs] = await db.execute(`
+            SELECT cl.*,
+                   op.product_name as original_product_name, op.product_code as original_product_code, op.product_unit as original_product_unit,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit,
+                   d.reference_no as disposal_reference, d.source_warehouse_id, sw.name as source_warehouse_name, sw.short_name as source_warehouse_short,
+                   wo.reference as wo_reference
+            FROM crusher_logs cl
+            LEFT JOIN products op ON cl.component_product_id = op.id
+            LEFT JOIN products rp ON COALESCE(cl.regrind_product_id, cl.component_product_id) = rp.id
+            LEFT JOIN ng_disposals d ON cl.disposal_id = d.id
+            LEFT JOIN warehouses sw ON d.source_warehouse_id = sw.id
+            LEFT JOIN work_orders wo ON cl.work_order_id = wo.id
+            WHERE cl.component_product_id = ? OR cl.regrind_product_id = ?
+            ORDER BY cl.id DESC
+        `, [id, id]);
 
         return res.json({ 
             success: true, 
             data: serialize({
                 ...product,
                 product_quantity: totalQty,
+                total_ng_qty: totalNgQty,
+                total_hold_qty: totalHoldQty,
+                total_quarantine_qty: totalQuarantineQty,
+                unit_cost: unitCost,
+                actual_value: Math.round(totalQty * unitCost),
+                ng_value: Math.round((totalNgQty + totalQuarantineQty + totalHoldQty) * unitCost),
                 units: serialize(units),
                 locations: serialize(mergedLocations),
-                product_suppliers: serialize(productSuppliers)
+                product_suppliers: serialize(productSuppliers),
+                ng_disposals: serialize(ngDisposals),
+                crusher_logs: serialize(crusherLogs)
             })
         });
     } catch (error) { res.status(500).json({ success: false, message: error.message }); }
@@ -688,7 +803,8 @@ exports.createProduct = async (req, res) => {
             product_type, bom_code, units, locations, part_number, tax_item_code,
             product_suppliers,
             brand, barcode, hsn_sat_code, purchase_price, weight_kg, volume_m3,
-            shelf_life_days, lead_time_days, valuation_method
+            shelf_life_days, lead_time_days, valuation_method,
+            std_packaging_qty, std_packaging_unit
         } = req.body;
         
         if (product_code === "" || (typeof product_code === 'string' && product_code.trim() === "")) {
@@ -708,8 +824,8 @@ exports.createProduct = async (req, res) => {
                 min_qty, max_qty, min_order, pcs_per_pack, product_stock_alert, product_type, bom_code, 
                 part_number, tax_item_code, brand, barcode, hsn_sat_code, 
                 purchase_price, weight_kg, volume_m3, shelf_life_days, lead_time_days, 
-                valuation_method, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+                valuation_method, std_packaging_qty, std_packaging_unit, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [
                 product_code ?? null, product_name, category_id ?? null, product_unit ?? null, product_price || 0, 
                 supplier_id || null, is_asset || 0, is_mandatory || 0, product_note ?? null, 
@@ -717,7 +833,8 @@ exports.createProduct = async (req, res) => {
                 part_number || null, tax_item_code || null,
                 brand || null, barcode || null, hsn_sat_code || null,
                 purchase_price || 0, weight_kg || 0, volume_m3 || 0,
-                shelf_life_days || 0, lead_time_days || 0, valuation_method || 'AVCO'
+                shelf_life_days || 0, lead_time_days || 0, valuation_method || 'AVCO',
+                Number(std_packaging_qty) || 0, std_packaging_unit ? String(std_packaging_unit).trim().toUpperCase() : null
             ]
         );
         
@@ -880,7 +997,8 @@ exports.updateProduct = async (req, res) => {
             product_type, bom_code, units, locations, part_number, tax_item_code,
             product_suppliers,
             brand, barcode, hsn_sat_code, purchase_price, weight_kg, volume_m3,
-            shelf_life_days, lead_time_days, valuation_method
+            shelf_life_days, lead_time_days, valuation_method,
+            std_packaging_qty, std_packaging_unit
         } = req.body;
         
         if (product_code === "" || (typeof product_code === 'string' && product_code.trim() === "")) {
@@ -900,6 +1018,7 @@ exports.updateProduct = async (req, res) => {
                 max_qty = ?, min_order = ?, pcs_per_pack = ?, product_type = ?, bom_code = ?, part_number = ?, tax_item_code = ?, 
                 brand = ?, barcode = ?, hsn_sat_code = ?, purchase_price = ?, weight_kg = ?, 
                 volume_m3 = ?, shelf_life_days = ?, lead_time_days = ?, valuation_method = ?, 
+                std_packaging_qty = ?, std_packaging_unit = ?,
                 updated_at = NOW() 
             WHERE id = ?`,
             [
@@ -910,6 +1029,7 @@ exports.updateProduct = async (req, res) => {
                 brand || null, barcode || null, hsn_sat_code || null,
                 purchase_price || 0, weight_kg || 0, volume_m3 || 0,
                 shelf_life_days || 0, lead_time_days || 0, valuation_method || 'AVCO',
+                Number(std_packaging_qty) || 0, std_packaging_unit ? String(std_packaging_unit).trim().toUpperCase() : null,
                 id
             ]
         );
@@ -1080,80 +1200,94 @@ exports.getProductTransactions = async (req, res) => {
         const currentYear = new Date().getFullYear();
         const currentMonth = new Date().getMonth() + 1;
         
-        // 1. Fetch Transactions with all required fields
-        const transQuery = `
-            SELECT 
-                'Pembelian' as type,
-                gr.date as date,
-                gr.reference as ref_no,
-                s.supplier_name as partner,
-                grd.qty_received as qty_in,
-                0 as qty_out,
-                COALESCE(pod.unit_price, p.product_price) as hpp,
-                COALESCE(pod.unit_price, p.product_price) as buy_price,
-                0 as sell_price,
-                p.product_unit as uom,
-                d.department_name as dept_name,
-                w.short_name as warehouse_code,
-                gr.note as description,
-                gr.id as gr_id
-            FROM goods_receipt_details grd
-            JOIN goods_receipts gr ON grd.gr_id = gr.id
-            JOIN products p ON grd.product_id = p.id
-            JOIN suppliers s ON gr.supplier_id = s.id
-            LEFT JOIN departments d ON gr.department_id = d.id
-            LEFT JOIN warehouses w ON gr.department_id = w.department_id -- Fallback link
-            LEFT JOIN purchase_order_details pod ON gr.po_id = pod.po_id AND grd.product_id = pod.product_id
-            WHERE grd.product_id = ?
-            
-            UNION ALL
-            
-            SELECT 
-                'Penjualan' as type,
-                sl.date as date,
-                sl.reference as ref_no,
-                sl.customer_name as partner,
-                0 as qty_in,
-                sd.quantity as qty_out,
-                p.product_price as hpp,
-                0 as buy_price,
-                sd.price as sell_price,
-                p.product_unit as uom,
-                'Sales' as dept_name,
-                'FG' as warehouse_code,
-                sl.note as description,
-                NULL as gr_id
-            FROM sale_details sd
-            JOIN sales sl ON sd.sale_id = sl.id
-            JOIN products p ON sd.product_id = p.id
-            WHERE sd.product_id = ?
+        // 1. Fetch Transactions across all integrated modules cleanly without SQL UNION collation issues
+        const [
+            [grRows],
+            [saleRows],
+            [adjRows],
+            [opnameRows],
+            [transferRows],
+            [crusherRows]
+        ] = await Promise.all([
+            db.execute(`
+                SELECT 'Pembelian' as type, gr.date as date, gr.reference as ref_no, s.supplier_name as partner,
+                       grd.qty_received as qty_in, 0 as qty_out,
+                       COALESCE(pod.unit_price, p.product_price) as hpp, COALESCE(pod.unit_price, p.product_price) as buy_price, 0 as sell_price,
+                       p.product_unit as uom, d.department_name as dept_name, w.short_name as warehouse_code, gr.note as description, gr.id as gr_id
+                FROM goods_receipt_details grd
+                JOIN goods_receipts gr ON grd.gr_id = gr.id
+                JOIN products p ON grd.product_id = p.id
+                JOIN suppliers s ON gr.supplier_id = s.id
+                LEFT JOIN departments d ON gr.department_id = d.id
+                LEFT JOIN warehouses w ON gr.department_id = w.department_id
+                LEFT JOIN purchase_order_details pod ON gr.po_id = pod.po_id AND grd.product_id = pod.product_id
+                WHERE grd.product_id = ?
+            `, [id]),
+            db.execute(`
+                SELECT 'Penjualan' as type, sl.date as date, sl.reference as ref_no, sl.customer_name as partner,
+                       0 as qty_in, sd.quantity as qty_out,
+                       p.product_price as hpp, 0 as buy_price, sd.price as sell_price,
+                       p.product_unit as uom, 'Sales' as dept_name, 'FG' as warehouse_code, sl.note as description, NULL as gr_id
+                FROM sale_details sd
+                JOIN sales sl ON sd.sale_id = sl.id
+                JOIN products p ON sd.product_id = p.id
+                WHERE sd.product_id = ?
+            `, [id]),
+            db.execute(`
+                SELECT 'Penyesuaian' as type, adj.date as date, adj.reference as ref_no, 'System' as partner,
+                       CASE WHEN ap.type = 'addition' THEN ap.quantity ELSE 0 END as qty_in,
+                       CASE WHEN ap.type = 'subtraction' THEN ap.quantity ELSE 0 END as qty_out,
+                       p.product_price as hpp, p.product_price as buy_price, p.product_price as sell_price,
+                       p.product_unit as uom, 'Gudang' as dept_name, 'WH' as warehouse_code, adj.note as description, NULL as gr_id
+                FROM adjusted_products ap
+                JOIN adjustments adj ON ap.adjustment_id = adj.id
+                JOIN products p ON ap.product_id = p.id
+                WHERE ap.product_id = ?
+            `, [id]),
+            db.execute(`
+                SELECT 'Stock Opname' as type, so.date as date, so.reference as ref_no, 'Stock Opname' as partner,
+                       CASE WHEN sod.qty_difference > 0 THEN sod.qty_difference ELSE 0 END as qty_in,
+                       CASE WHEN sod.qty_difference < 0 THEN ABS(sod.qty_difference) ELSE 0 END as qty_out,
+                       COALESCE(NULLIF(p.purchase_price, 0), p.product_price, 0) as hpp,
+                       COALESCE(NULLIF(p.purchase_price, 0), p.product_price, 0) as buy_price, 0 as sell_price,
+                       p.product_unit as uom, 'Gudang' as dept_name, COALESCE(w.short_name, 'WH') as warehouse_code, so.note as description, NULL as gr_id
+                FROM stock_opname_details sod
+                JOIN stock_opnames so ON sod.opname_id = so.id
+                JOIN products p ON sod.product_id = p.id
+                LEFT JOIN warehouses w ON so.warehouse_id = w.id
+                WHERE sod.product_id = ? AND sod.qty_difference != 0 AND so.status = 'Completed'
+            `, [id]),
+            db.execute(`
+                SELECT CONCAT('Transfer (', it.transfer_type, ')') as type, COALESCE(it.received_date, it.transfer_date) as date,
+                       it.reference_no as ref_no, CONCAT(COALESCE(fw.short_name, 'WH'), ' -> ', COALESCE(tw.short_name, 'WH')) as partner,
+                       CASE WHEN it.to_warehouse_id IS NOT NULL AND it.status = 'Received' THEN COALESCE(itd.qty_received, itd.qty_sent) ELSE 0 END as qty_in,
+                       CASE WHEN it.from_warehouse_id IS NOT NULL THEN itd.qty_sent ELSE 0 END as qty_out,
+                       COALESCE(NULLIF(p.purchase_price, 0), p.product_price, 0) as hpp,
+                       COALESCE(NULLIF(p.purchase_price, 0), p.product_price, 0) as buy_price, 0 as sell_price,
+                       p.product_unit as uom, 'Transfer' as dept_name, COALESCE(tw.short_name, fw.short_name, 'WH') as warehouse_code, it.notes as description, NULL as gr_id
+                FROM internal_transfer_details itd
+                JOIN internal_transfers it ON itd.transfer_id = it.id
+                JOIN products p ON itd.product_id = p.id
+                LEFT JOIN warehouses fw ON it.from_warehouse_id = fw.id
+                LEFT JOIN warehouses tw ON it.to_warehouse_id = tw.id
+                WHERE itd.product_id = ?
+            `, [id]),
+            db.execute(`
+                SELECT CASE WHEN cl.regrind_product_id = ? AND cl.qty_regrind_resin > 0 THEN 'Crusher Regrind Masuk' ELSE 'Crusher NG Proses' END as type,
+                       cl.created_at as date, COALESCE(d.reference_no, CONCAT('CRH-', cl.id)) as ref_no, 'Crusher' as partner,
+                       CASE WHEN cl.regrind_product_id = ? THEN COALESCE(cl.qty_regrind_resin, 0) ELSE 0 END as qty_in,
+                       CASE WHEN cl.component_product_id = ? AND (cl.regrind_product_id IS NULL OR cl.regrind_product_id != ?) THEN COALESCE(cl.qty_ng_component, 0) ELSE 0 END as qty_out,
+                       CASE WHEN cl.regrind_product_id = ? THEN COALESCE(NULLIF(cl.regrind_unit_cost, 0), p.product_price, 0) ELSE COALESCE(NULLIF(cl.ng_unit_cost, 0), p.product_price, 0) END as hpp,
+                       0 as buy_price, 0 as sell_price, p.product_unit as uom, 'Crusher' as dept_name, 'CRH' as warehouse_code, cl.action as description, NULL as gr_id
+                FROM crusher_logs cl
+                JOIN products p ON p.id = ?
+                LEFT JOIN ng_disposals d ON cl.disposal_id = d.id
+                WHERE (cl.component_product_id = ? OR cl.regrind_product_id = ?)
+            `, [id, id, id, id, id, id, id, id])
+        ]);
 
-            UNION ALL
-
-            SELECT 
-                'Penyesuaian' as type,
-                adj.date as date,
-                adj.reference as ref_no,
-                'System' as partner,
-                CASE WHEN ap.type = 'addition' THEN ap.quantity ELSE 0 END as qty_in,
-                CASE WHEN ap.type = 'subtraction' THEN ap.quantity ELSE 0 END as qty_out,
-                p.product_price as hpp,
-                p.product_price as buy_price,
-                p.product_price as sell_price,
-                p.product_unit as uom,
-                'Gudang' as dept_name,
-                'WH' as warehouse_code,
-                adj.note as description,
-                NULL as gr_id
-            FROM adjusted_products ap
-            JOIN adjustments adj ON ap.adjustment_id = adj.id
-            JOIN products p ON ap.product_id = p.id
-            WHERE ap.product_id = ?
-            
-            ORDER BY date ASC
-        `;
-        
-        const [transactions] = await db.execute(transQuery, [id, id, id]);
+        const transactions = [...grRows, ...saleRows, ...adjRows, ...opnameRows, ...transferRows, ...crusherRows]
+            .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
 
         // 2. Fetch Back Order PO Stats
         const [boPoRows] = await db.execute(`
@@ -1413,42 +1547,60 @@ exports.getStockStats = async (req, res) => {
             return Math.max(Number(minQty || 0) / 10, 100);
         };
 
-        // Helper to get row base stock details (pre-multipliers)
+        // Helper to get real-time row base stock details (Actual OK vs NG/Quarantine/Hold)
         const getRowBaseStock = (r, whId) => {
             if (!r.ps_id) {
-                // Parent only product
                 const prodLocations = locations.filter(l => String(l.product_id) === String(r.id));
-                const mergedLocations = prodLocations.map(loc => {
+                const mergedLocations = warehouses.map(w => {
+                    const loc = prodLocations.find(l => String(l.warehouse_id) === String(w.id));
                     const wsItemsForWh = warehouseStocks.filter(
-                        ws => String(ws.product_id) === String(r.id) && String(ws.warehouse_id) === String(loc.warehouse_id)
+                        ws => String(ws.product_id) === String(r.id) && String(ws.warehouse_id) === String(w.id)
                     );
-                    const accumulatedStock = wsItemsForWh.reduce((sum, s) => sum + Number(s.qty_stock), 0);
-                    return { ...loc, stock: accumulatedStock };
+                    const okStock = wsItemsForWh.filter(s => (s.stock_condition || 'OK') === 'OK').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const ngStock = wsItemsForWh.filter(s => s.stock_condition === 'NG').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const holdStock = wsItemsForWh.filter(s => s.stock_condition === 'Hold').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    const quarantineStock = wsItemsForWh.filter(s => s.stock_condition === 'Quarantine').reduce((sum, s) => sum + Number(s.qty_stock), 0);
+                    return {
+                        warehouse_id: w.id,
+                        stock: okStock,
+                        ng_stock: ngStock,
+                        hold_stock: holdStock,
+                        quarantine_stock: quarantineStock,
+                        min_qty: loc ? loc.min_qty : (r.parent_min_qty || 0),
+                        max_qty: loc ? loc.max_qty : (r.parent_max_qty || 0)
+                    };
                 });
-                
+
                 if (whId && whId !== 'all' && whId !== 'undefined') {
                     const loc = mergedLocations.find(l => String(l.warehouse_id) === String(whId));
                     return {
                         stock: loc ? loc.stock : 0,
+                        ng_stock: loc ? loc.ng_stock : 0,
+                        hold_stock: loc ? loc.hold_stock : 0,
+                        quarantine_stock: loc ? loc.quarantine_stock : 0,
                         min_qty: loc ? loc.min_qty : (r.parent_min_qty || 0),
                         max_qty: loc ? loc.max_qty : (r.parent_max_qty || 0)
                     };
                 } else {
-                    const stock = mergedLocations.reduce((sum, loc) => sum + loc.stock, 0);
                     return {
-                        stock,
+                        stock: mergedLocations.reduce((sum, loc) => sum + loc.stock, 0),
+                        ng_stock: mergedLocations.reduce((sum, loc) => sum + loc.ng_stock, 0),
+                        hold_stock: mergedLocations.reduce((sum, loc) => sum + loc.hold_stock, 0),
+                        quarantine_stock: mergedLocations.reduce((sum, loc) => sum + loc.quarantine_stock, 0),
                         min_qty: r.parent_min_qty || 0,
                         max_qty: r.parent_max_qty || 0
                     };
                 }
             } else {
-                // Supplier expanded product
                 const wsForSupplier = warehouseStocks.filter(ws => String(ws.product_id) === String(r.id) && String(ws.supplier_id) === String(r.ps_supplier_id));
                 const supplierLocations = warehouses.map(w => {
-                    const ws = wsForSupplier.find(ws => String(ws.warehouse_id) === String(w.id));
+                    const wsList = wsForSupplier.filter(ws => String(ws.warehouse_id) === String(w.id));
                     return {
                         warehouse_id: w.id,
-                        stock: ws ? Number(ws.qty_stock) : 0,
+                        stock: wsList.filter(s => (s.stock_condition || 'OK') === 'OK').reduce((sum, s) => sum + Number(s.qty_stock), 0),
+                        ng_stock: wsList.filter(s => s.stock_condition === 'NG').reduce((sum, s) => sum + Number(s.qty_stock), 0),
+                        hold_stock: wsList.filter(s => s.stock_condition === 'Hold').reduce((sum, s) => sum + Number(s.qty_stock), 0),
+                        quarantine_stock: wsList.filter(s => s.stock_condition === 'Quarantine').reduce((sum, s) => sum + Number(s.qty_stock), 0),
                         min_qty: Number(r.ps_min_qty || 0),
                         max_qty: Number(r.ps_max_qty || 0)
                     };
@@ -1458,13 +1610,18 @@ exports.getStockStats = async (req, res) => {
                     const loc = supplierLocations.find(l => String(l.warehouse_id) === String(whId));
                     return {
                         stock: loc ? loc.stock : 0,
+                        ng_stock: loc ? loc.ng_stock : 0,
+                        hold_stock: loc ? loc.hold_stock : 0,
+                        quarantine_stock: loc ? loc.quarantine_stock : 0,
                         min_qty: loc ? loc.min_qty : Number(r.ps_min_qty || 0),
                         max_qty: loc ? loc.max_qty : Number(r.ps_max_qty || 0)
                     };
                 } else {
-                    const stock = supplierLocations.reduce((sum, loc) => sum + loc.stock, 0);
                     return {
-                        stock,
+                        stock: supplierLocations.reduce((sum, loc) => sum + loc.stock, 0),
+                        ng_stock: supplierLocations.reduce((sum, loc) => sum + loc.ng_stock, 0),
+                        hold_stock: supplierLocations.reduce((sum, loc) => sum + loc.hold_stock, 0),
+                        quarantine_stock: supplierLocations.reduce((sum, loc) => sum + loc.quarantine_stock, 0),
                         min_qty: Number(r.ps_min_qty || 0),
                         max_qty: Number(r.ps_max_qty || 0)
                     };
@@ -1472,13 +1629,8 @@ exports.getStockStats = async (req, res) => {
             }
         };
 
-        // Helper to get simulated stock on a specific day
-        const getSimulatedStock = (baseStock, productId, dayNum, mDiff) => {
-            const mMultiplier = Math.max(0.7, Math.min(1.3, 1.0 + (mDiff * 0.05)));
-            // Apply daily fluctuations using a deterministic sine wave based on dayNum and productId
-            const dailyMultiplier = mMultiplier * (1.0 + Math.sin(dayNum * 0.7 + productId) * 0.08);
-            return Math.max(0, Math.round(baseStock * dailyMultiplier));
-        };
+        // Real actual stock without artificial math simulation
+        const getActualStockForDay = (baseStock) => Math.max(0, Number(baseStock || 0));
 
         const underStockList = [];
         const overStockList = [];
@@ -1489,12 +1641,14 @@ exports.getStockStats = async (req, res) => {
         let underStock = 0;
         let overStock = 0;
         let optimalStock = 0;
+        let totalNgItemsQty = 0;
 
         for (const r of rows) {
             const baseDetails = getRowBaseStock(r, warehouse_id);
-            const actualQty = getSimulatedStock(baseDetails.stock, r.id, targetDay, monthDiff);
+            const actualQty = getActualStockForDay(baseDetails.stock);
             const minQty = baseDetails.min_qty;
             const maxQty = baseDetails.max_qty;
+            totalNgItemsQty += Number(baseDetails.ng_stock || 0) + Number(baseDetails.quarantine_stock || 0);
 
             let productName = '';
             let productCode = '';
@@ -1515,6 +1669,9 @@ exports.getStockStats = async (req, res) => {
                 product_name: productName,
                 product_code: productCode,
                 actual_qty: actualQty,
+                ng_qty: baseDetails.ng_stock || 0,
+                hold_qty: baseDetails.hold_stock || 0,
+                quarantine_qty: baseDetails.quarantine_stock || 0,
                 min_qty: minQty,
                 max_qty: maxQty,
                 days: daysOfStock,
@@ -1587,7 +1744,7 @@ exports.getStockStats = async (req, res) => {
 
                 for (const r of rows) {
                     const baseDetails = getRowBaseStock(r, warehouse_id);
-                    const actualQty = getSimulatedStock(baseDetails.stock, r.id, d, monthDiff);
+                    const actualQty = getActualStockForDay(baseDetails.stock);
                     const minQty = baseDetails.min_qty;
                     const maxQty = baseDetails.max_qty;
 
@@ -1619,6 +1776,7 @@ exports.getStockStats = async (req, res) => {
         return res.json({
             success: true,
             total_items: totalItems,
+            total_ng_qty: totalNgItemsQty,
             under_stock: underStock,
             over_stock: overStock,
             optimal_stock: optimalStock,
@@ -1635,6 +1793,133 @@ exports.getStockStats = async (req, res) => {
 
     } catch (error) {
         console.error('getStockStats Error:', error);
+        res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.getNgCrusherOverview = async (req, res) => {
+    try {
+        // 1. Real-time Actual (OK) & NG / Hold / Quarantine totals across warehouses
+        const [stockTotals] = await db.query(`
+            SELECT
+                COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock ELSE 0 END), 0) as total_actual_qty,
+                COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) ELSE 0 END), 0) as total_actual_value,
+                COALESCE(SUM(CASE WHEN ws.stock_condition = 'NG' THEN ws.qty_stock ELSE 0 END), 0) as total_ng_qty,
+                COALESCE(SUM(CASE WHEN ws.stock_condition = 'NG' THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) ELSE 0 END), 0) as total_ng_value,
+                COALESCE(SUM(CASE WHEN ws.stock_condition = 'Quarantine' THEN ws.qty_stock ELSE 0 END), 0) as total_quarantine_qty,
+                COALESCE(SUM(CASE WHEN ws.stock_condition = 'Quarantine' THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) ELSE 0 END), 0) as total_quarantine_value,
+                COALESCE(SUM(CASE WHEN ws.stock_condition = 'Hold' THEN ws.qty_stock ELSE 0 END), 0) as total_hold_qty
+            FROM warehouse_stocks ws
+            JOIN products p ON ws.product_id = p.id
+            LEFT JOIN product_units pu ON p.id = pu.product_id AND pu.level = 1
+        `);
+
+        // 2. Active NG / Quarantine stock rows per product & warehouse
+        const [ngStocks] = await db.query(`
+            SELECT ws.id, ws.product_id, ws.warehouse_id, ws.stock_condition, ws.qty_stock,
+                   COALESCE(NULLIF(ws.hpp, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) as unit_cost,
+                   ROUND(ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0), 2) as total_value,
+                   p.product_name, p.product_code, p.product_type, p.product_unit,
+                   w.name as warehouse_name, w.short_name as warehouse_short_name
+            FROM warehouse_stocks ws
+            JOIN products p ON ws.product_id = p.id
+            LEFT JOIN product_units pu ON p.id = pu.product_id AND pu.level = 1
+            LEFT JOIN warehouses w ON ws.warehouse_id = w.id
+            WHERE COALESCE(ws.stock_condition, 'OK') IN ('NG', 'Quarantine', 'Hold') AND ws.qty_stock > 0
+            ORDER BY ws.updated_at DESC, ws.id DESC
+        `);
+
+        // 3. Pending & In_Progress & Recent Completed NG Disposals with valuation
+        const [ngDisposals] = await db.query(`
+            SELECT d.*,
+                   p.product_name, p.product_code, p.product_unit, p.product_type,
+                   COALESCE(NULLIF(d.ng_unit_cost, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) as effective_ng_unit_cost,
+                   CASE WHEN COALESCE(d.ng_total_value, 0) > 0 THEN d.ng_total_value
+                        ELSE ROUND(d.qty * COALESCE(NULLIF(d.ng_unit_cost, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0), 2)
+                   END as computed_ng_value,
+                   sw.name as source_warehouse_name, sw.short_name as source_warehouse_short,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit
+            FROM ng_disposals d
+            JOIN products p ON d.product_id = p.id
+            LEFT JOIN product_units pu ON p.id = pu.product_id AND pu.level = 1
+            LEFT JOIN warehouses sw ON d.source_warehouse_id = sw.id
+            LEFT JOIN products rp ON d.regrind_product_id = rp.id
+            ORDER BY (d.status != 'Completed') DESC, d.id DESC
+            LIMIT 100
+        `);
+
+        // 4. Material Crusher stocks & total valuation (Regrind / Crusher products + crusher_logs outputs)
+        const [crusherMaterials] = await db.query(`
+            SELECT p.id, p.product_code, p.product_name, p.product_type, p.product_unit,
+                   COALESCE(pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) as unit_cost,
+                   COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock ELSE 0 END), 0) as actual_stock,
+                   COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) ELSE 0 END), 0) as total_material_value,
+                   COALESCE(cl_agg.total_crushed_from_ng, 0) as total_crushed_qty_produced,
+                   COALESCE(cl_agg.total_source_ng_qty, 0) as total_source_ng_qty,
+                   COALESCE(cl_agg.total_source_ng_value, 0) as total_source_ng_value
+            FROM products p
+            LEFT JOIN product_units pu ON p.id = pu.product_id AND pu.level = 1
+            LEFT JOIN warehouse_stocks ws ON ws.product_id = p.id
+            LEFT JOIN (
+                SELECT COALESCE(regrind_product_id, component_product_id) as mat_id,
+                       SUM(qty_regrind_resin) as total_crushed_from_ng,
+                       SUM(qty_ng_component) as total_source_ng_qty,
+                       SUM(ng_total_value) as total_source_ng_value
+                FROM crusher_logs
+                GROUP BY COALESCE(regrind_product_id, component_product_id)
+            ) cl_agg ON cl_agg.mat_id = p.id
+            WHERE p.product_type = 'Crusher'
+               OR p.product_name LIKE '%Regrind%'
+               OR p.product_name LIKE '%Crusher%'
+               OR cl_agg.mat_id IS NOT NULL
+            GROUP BY p.id, p.product_code, p.product_name, p.product_type, p.product_unit, pu.buy_price, p.purchase_price, p.product_price, cl_agg.total_crushed_from_ng, cl_agg.total_source_ng_qty, cl_agg.total_source_ng_value
+            ORDER BY actual_stock DESC, p.product_name ASC
+        `);
+
+        // 5. Recent Crusher Conversions
+        const [crusherConversions] = await db.query(`
+            SELECT cl.*,
+                   op.product_name as original_product_name, op.product_code as original_product_code, op.product_type as original_product_type, op.product_unit as original_product_unit,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit,
+                   d.reference_no as disposal_reference, wo.reference as wo_reference
+            FROM crusher_logs cl
+            LEFT JOIN products op ON cl.component_product_id = op.id
+            LEFT JOIN products rp ON COALESCE(cl.regrind_product_id, cl.component_product_id) = rp.id
+            LEFT JOIN ng_disposals d ON cl.disposal_id = d.id
+            LEFT JOIN work_orders wo ON cl.work_order_id = wo.id
+            ORDER BY cl.id DESC
+            LIMIT 50
+        `);
+
+        const totalCrusherMatQty = crusherMaterials.reduce((s, m) => s + Number(m.actual_stock || 0), 0);
+        const totalCrusherMatVal = crusherMaterials.reduce((s, m) => s + Number(m.total_material_value || 0), 0);
+        const totalNgDisposalsVal = ngDisposals.reduce((s, d) => s + Number(d.computed_ng_value || 0), 0);
+        const pendingDisposalsCount = ngDisposals.filter(d => d.status !== 'Completed').length;
+
+        return res.json({
+            success: true,
+            data: serialize({
+                summary: {
+                    total_actual_qty: Number(stockTotals[0]?.total_actual_qty || 0),
+                    total_actual_value: Number(stockTotals[0]?.total_actual_value || 0),
+                    total_ng_qty: Number(stockTotals[0]?.total_ng_qty || 0),
+                    total_ng_value: Number(stockTotals[0]?.total_ng_value || 0),
+                    total_quarantine_qty: Number(stockTotals[0]?.total_quarantine_qty || 0),
+                    total_quarantine_value: Number(stockTotals[0]?.total_quarantine_value || 0),
+                    total_hold_qty: Number(stockTotals[0]?.total_hold_qty || 0),
+                    pending_ng_disposal_count: pendingDisposalsCount,
+                    total_ng_disposals_value: totalNgDisposalsVal,
+                    total_crusher_material_qty: totalCrusherMatQty,
+                    total_crusher_material_value: totalCrusherMatVal
+                },
+                ng_stocks: ngStocks,
+                ng_disposals: ngDisposals,
+                crusher_materials: crusherMaterials,
+                crusher_conversions: crusherConversions
+            })
+        });
+    } catch (error) {
+        console.error('getNgCrusherOverview Error:', error);
         res.status(500).json({ success: false, message: error.message });
     }
 };

@@ -41,7 +41,14 @@ export default function ApprovalRequestPage() {
   const monthParam = searchParams.get("month");
   const yearParam = searchParams.get("year");
 
-  const [activeTab, setActiveTab] = useState<string>(tabParam || "budget");
+  const normalizeTab = (t: string | null) => {
+    if (!t) return "budget";
+    const upper = t.toUpperCase();
+    if (upper === "MDP" || upper === "INV_NEW") return "inv_change";
+    return t;
+  };
+
+  const [activeTab, setActiveTab] = useState<string>(normalizeTab(tabParam));
   const [dynamicTypes, setDynamicTypes] = useState<any[]>([]);
 
   const [selectedMonth, setSelectedMonth] = useState(
@@ -92,6 +99,13 @@ export default function ApprovalRequestPage() {
     setSkipApproveConfirm(next);
     sessionStorage.setItem("skip_approve_confirm", next ? "true" : "false");
   };
+
+  useEffect(() => {
+    const normalized = normalizeTab(tabParam);
+    if (tabParam && normalized !== activeTab) {
+      setActiveTab(normalized);
+    }
+  }, [tabParam]);
 
   const handleTabChange = (tab: any) => {
     setActiveTab(tab);
@@ -359,12 +373,14 @@ export default function ApprovalRequestPage() {
     },
   ];
 
-  const builtinCodes = new Set(["PR", "Budget", "Sales", "Product", "INV_CHANGE", "MPP"]);
+  const builtinCodes = new Set(["PR", "Budget", "Sales", "Product", "INV_CHANGE", "INV_NEW", "MDP", "MPP"]);
   const extraDynamicTabs = dynamicTypes
     .filter(
       (t) =>
         t.approval_code &&
         !builtinCodes.has(t.approval_code) &&
+        t.target_table !== "products" &&
+        t.target_table !== "product_change_requests" &&
         (Boolean(t.auto_trigger) ||
           Boolean(t.target_table && Number(t.id) > 28) ||
           (counts[t.approval_code] || counts[`type_${t.id}`] || 0) > 0 ||

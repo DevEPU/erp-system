@@ -37,6 +37,8 @@ interface Product {
   product_name: string;
   product_unit?: string;
   product_price?: number;
+  std_packaging_qty?: number;
+  std_packaging_unit?: string;
 }
 
 interface Warehouse {
@@ -69,15 +71,41 @@ interface BOMItem {
   product_name: string;
   unit: string;
   qty_bom: number;
+  qty_bom_raw: number;
   qty_required: number;
   price: number;
   warehouse_code: string;
   item_type: string;
+  use_std_packaging: boolean;
+  std_packaging_qty: number;
+  std_packaging_unit: string;
+  is_rounded_up: boolean;
 }
+
+const calculateAdjustedQty = (
+  rawQty: number,
+  useStdPackaging: boolean,
+  stdPackQty: number,
+  isRoundedUp: boolean
+): number => {
+  const safeRaw = Math.max(0, Number(rawQty) || 0);
+  if (safeRaw === 0) return 0;
+  const baseQty = isRoundedUp ? Math.ceil(safeRaw - 1e-9) : safeRaw;
+  if (useStdPackaging && stdPackQty > 0) {
+    const packs = Math.ceil((baseQty - 1e-9) / stdPackQty);
+    return Number((packs * stdPackQty).toFixed(4));
+  }
+  return Number(baseQty.toFixed(4));
+};
+
+const getPackCount = (qty: number, stdPackQty: number): number => {
+  if (!stdPackQty || stdPackQty <= 0 || qty <= 0) return 0;
+  return Math.ceil((qty - 1e-9) / stdPackQty);
+};
 
 export default function WorkOrderPage() {
   const router = useRouter();
-  
+
   // Dashboard & Listing states
   const [workOrders, setWorkOrders] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
@@ -123,7 +151,7 @@ export default function WorkOrderPage() {
   const [soList, setSoList] = useState<SalesOrder[]>([]);
   const [departmentsList, setDepartmentsList] = useState<any[]>([]);
   const [tipeBarangJadiList, setTipeBarangJadiList] = useState<any[]>([]);
-  
+
   // PrO states
   const [proList, setProList] = useState<any[]>([]);
   const [filteredProList, setFilteredProList] = useState<any[]>([]);
@@ -148,7 +176,7 @@ export default function WorkOrderPage() {
   const [injQtyNg, setInjQtyNg] = useState(0);
   const [injType, setInjType] = useState<"regular" | "insert">("regular");
   const [injCompNgList, setInjCompNgList] = useState<any[]>([]);
-  
+
   // Temporary inputs for single component NG addition
   const [selCompId, setSelCompId] = useState("");
   const [selCompQty, setSelCompQty] = useState(1);
@@ -160,7 +188,7 @@ export default function WorkOrderPage() {
   // Form step 3: Repair
   const [repQtyOk, setRepQtyOk] = useState(0);
   const [repQtyNg, setRepQtyNg] = useState(0);
-  
+
   // Form step 4: FG Receipt
   const [recQty, setRecQty] = useState(0);
 
@@ -200,7 +228,7 @@ export default function WorkOrderPage() {
     if (selectedWo) {
       loadRealtimeStocks();
       fetchProductionOutputs();
-      
+
       // Auto prefill forms based on WO target
       const remainingTarget = Math.max(0, Number(selectedWo.target_qty) - Number(selectedWo.qty_produced || 0));
       setInjQtyOk(remainingTarget);
@@ -381,10 +409,19 @@ export default function WorkOrderPage() {
   // Recalculate component requirements when Qty W.O. changes
   useEffect(() => {
     setWoMaterials((prev) =>
-      prev.map((item) => ({
-        ...item,
-        qty_required: item.qty_bom * woTargetQty
-      }))
+      prev.map((item) => {
+        const rawQty = Number((item.qty_bom * woTargetQty).toFixed(4));
+        return {
+          ...item,
+          qty_bom_raw: rawQty,
+          qty_required: calculateAdjustedQty(
+            rawQty,
+            !!item.use_std_packaging,
+            Number(item.std_packaging_qty || 0),
+            !!item.is_rounded_up
+          )
+        };
+      })
     );
   }, [woTargetQty]);
 
@@ -540,7 +577,7 @@ export default function WorkOrderPage() {
     const year = now.getFullYear().toString().slice(-2);
     const month = String(now.getMonth() + 1).padStart(2, '0');
     const prefix = `WO/MAT-EPU/${year}/${month}/`;
-    
+
     let maxSeq = 0;
     existingWos.forEach(wo => {
       if (wo.reference && wo.reference.startsWith(prefix)) {
@@ -575,17 +612,17 @@ export default function WorkOrderPage() {
       setSelectedProId("");
       return;
     }
-    
+
     const matched = soList.find(s => String(s.id) === String(osId));
     setSelectedSoRef(matched ? matched.reference || matched.no_po_customer || "" : "");
-    
+
     try {
       const res = await api.express.get(`/order-sheets/${osId}`);
       if (res && res.data && res.data.success) {
         const details = res.data.data.details || [];
         const productCodes = details.map((d: any) => d.product_code).filter(Boolean);
         const productIds = details.map((d: any) => Number(d.product_id)).filter(Boolean);
-        
+
         const filtered = proList.filter((pro: any) => {
           const proPCode = pro.product_code || pro.productCode;
           const proPId = pro.product_id || pro.productId;
@@ -652,7 +689,7 @@ export default function WorkOrderPage() {
   const handleProChange = (proId: string) => {
     setSelectedProId(proId);
     if (!proId) return;
-    
+
     const matchedPro = proList.find(p => String(p.id) === String(proId));
     if (matchedPro) {
       // Synchronize back to the linked order sheet if any
@@ -664,7 +701,7 @@ export default function WorkOrderPage() {
 
       const proPCode = matchedPro.product_code || matchedPro.productCode;
       const proTargetQty = matchedPro.target_qty || matchedPro.targetQty || 1;
-      
+
       setWoTargetQty(Number(proTargetQty));
 
       // Auto select default warehouses, department and type
@@ -676,7 +713,7 @@ export default function WorkOrderPage() {
       if (matchedDept) {
         setSelectedDeptId(String(matchedDept.id));
       }
-      
+
       const matchedBom = bomsList.find(bom => bom.finished_good_code === proPCode);
       if (matchedBom) {
         handleBomChange(String(matchedBom.id), Number(proTargetQty));
@@ -791,28 +828,36 @@ export default function WorkOrderPage() {
         const bom = res.data.data;
         const items = res.data.items || [];
         setSelectedBomDetail(bom);
-        
+
         const targetQtyForCalc = customTargetQty !== undefined ? customTargetQty : woTargetQty;
-        
+
         // Map BOM items to table rows
         const mapped = items.map((item: any, idx: number) => {
           const matchedProd = allProducts.find(p => p.product_code === item.product_code);
+          const rawQty = Number((Number(item.qty) * targetQtyForCalc).toFixed(4));
+          const stdPackQty = Number(item.std_packaging_qty || matchedProd?.std_packaging_qty || 0);
+          const stdPackUnit = String(item.std_packaging_unit || matchedProd?.std_packaging_unit || "").toUpperCase();
           return {
             id: idx.toString(),
             product_id: item.product_id || matchedProd?.id || null,
             product_code: item.product_code,
             product_name: item.product_name,
-            unit: item.unit || "Pcs",
+            unit: item.unit || matchedProd?.product_unit || "Pcs",
             qty_bom: Number(item.qty),
-            qty_required: Number(item.qty) * targetQtyForCalc,
+            qty_bom_raw: rawQty,
+            qty_required: rawQty,
             price: Number(item.price) || matchedProd?.product_price || 0,
             warehouse_code: item.warehouse_code || "GPR",
-            item_type: item.item_type || "RAW"
+            item_type: item.item_type || "RAW",
+            use_std_packaging: false,
+            std_packaging_qty: stdPackQty,
+            std_packaging_unit: stdPackUnit,
+            is_rounded_up: false
           };
         });
-        
+
         setWoMaterials(mapped);
-        
+
         // Auto select target warehouse if specified in BOM
         if (bom.target_warehouse_id) {
           setTargetWarehouseId(bom.target_warehouse_id.toString());
@@ -824,9 +869,54 @@ export default function WorkOrderPage() {
   };
 
   const handleBomItemChange = (index: number, field: string, value: any) => {
-    const updated = [...woMaterials];
-    (updated[index] as any)[field] = value;
-    setWoMaterials(updated);
+    setWoMaterials((prev) => {
+      const updated = [...prev];
+      const current = { ...updated[index], [field]: value } as BOMItem;
+      if (field === "use_std_packaging" || field === "is_rounded_up") {
+        current.qty_required = calculateAdjustedQty(
+          current.qty_bom_raw,
+          !!current.use_std_packaging,
+          Number(current.std_packaging_qty || 0),
+          !!current.is_rounded_up
+        );
+      }
+      updated[index] = current;
+      return updated;
+    });
+  };
+
+  const handleToggleAllStdPackaging = (checked: boolean) => {
+    setWoMaterials((prev) =>
+      prev.map((item) => {
+        if (Number(item.std_packaging_qty || 0) <= 0) return item;
+        const useStd = checked;
+        return {
+          ...item,
+          use_std_packaging: useStd,
+          qty_required: calculateAdjustedQty(
+            item.qty_bom_raw,
+            useStd,
+            Number(item.std_packaging_qty || 0),
+            !!item.is_rounded_up
+          )
+        };
+      })
+    );
+  };
+
+  const handleToggleAllRoundUp = (checked: boolean) => {
+    setWoMaterials((prev) =>
+      prev.map((item) => ({
+        ...item,
+        is_rounded_up: checked,
+        qty_required: calculateAdjustedQty(
+          item.qty_bom_raw,
+          !!item.use_std_packaging,
+          Number(item.std_packaging_qty || 0),
+          checked
+        )
+      }))
+    );
   };
 
   const handleRemoveBomItem = (index: number) => {
@@ -843,25 +933,51 @@ export default function WorkOrderPage() {
         product_code: "",
         product_name: "",
         unit: "Pcs",
+        qty_bom_raw: 1,
         qty_required: 1,
-        price: 0
+        price: 0,
+        use_std_packaging: false,
+        std_packaging_qty: 0,
+        std_packaging_unit: "",
+        is_rounded_up: false
       }
     ]);
   };
 
   const handleAdditionalChange = (index: number, field: string, value: any) => {
     const updated = [...additionalMaterials];
-    updated[index][field] = value;
-    
+    const current = { ...updated[index], [field]: value };
+
     if (field === "product_code") {
       const prod = allProducts.find(p => p.product_code === value);
       if (prod) {
-        updated[index]["product_id"] = prod.id;
-        updated[index]["product_name"] = prod.product_name;
-        updated[index]["unit"] = prod.product_unit || "Pcs";
-        updated[index]["price"] = Number(prod.product_price) || 0;
+        current["product_id"] = prod.id;
+        current["product_name"] = prod.product_name;
+        current["unit"] = prod.product_unit || "Pcs";
+        current["price"] = Number(prod.product_price) || 0;
+        current["std_packaging_qty"] = Number(prod.std_packaging_qty || 0);
+        current["std_packaging_unit"] = String(prod.std_packaging_unit || "").toUpperCase();
+        current["use_std_packaging"] = false;
+        current["qty_required"] = calculateAdjustedQty(
+          Number(current["qty_bom_raw"] ?? current["qty_required"] ?? 1),
+          false,
+          current["std_packaging_qty"],
+          !!current["is_rounded_up"]
+        );
       }
+    } else if (field === "qty_required" && !current["use_std_packaging"] && !current["is_rounded_up"]) {
+      current["qty_bom_raw"] = Number(value) || 0;
+    } else if (field === "use_std_packaging" || field === "is_rounded_up") {
+      const rawVal = current["qty_bom_raw"] !== undefined ? Number(current["qty_bom_raw"]) : Number(current["qty_required"] || 0);
+      current["qty_bom_raw"] = rawVal;
+      current["qty_required"] = calculateAdjustedQty(
+        rawVal,
+        !!current["use_std_packaging"],
+        Number(current["std_packaging_qty"] || 0),
+        !!current["is_rounded_up"]
+      );
     }
+    updated[index] = current;
     setAdditionalMaterials(updated);
   };
 
@@ -893,7 +1009,12 @@ export default function WorkOrderPage() {
         }
         return {
           product_id: pId,
-          qty_required: item.qty_required
+          qty_bom_raw: item.qty_bom_raw !== undefined ? Number(item.qty_bom_raw) : Number(item.qty_required),
+          qty_required: Number(item.qty_required),
+          use_std_packaging: !!item.use_std_packaging,
+          std_packaging_qty: Number(item.std_packaging_qty || 0) || null,
+          std_packaging_unit: item.std_packaging_unit || null,
+          is_rounded_up: !!item.is_rounded_up
         };
       })
       .filter(item => item.product_id && item.qty_required > 0);
@@ -934,7 +1055,7 @@ export default function WorkOrderPage() {
         });
         alert("Work Order berhasil disimpan.");
       }
-      
+
       setIsCreating(false);
       setIsEditing(false);
       setEditingWoId(null);
@@ -951,18 +1072,25 @@ export default function WorkOrderPage() {
   const openCreateIssuance = async () => {
     if (!selectedWo) return;
     await loadMatkomStocks();
-    
+
     const details = selectedWo.materials.map((m: any) => {
+      const remaining = Math.max(0, Number((Number(m.qty_required) - Number(m.qty_issued)).toFixed(4)));
       return {
         product_id: m.product_id,
         product_name: m.product_name,
         product_code: m.product_code,
-        qty_required: Number(m.qty_required) - Number(m.qty_issued),
+        product_unit: m.product_unit || "Pcs",
+        qty_bom_raw: m.qty_bom_raw !== null && m.qty_bom_raw !== undefined ? Number(m.qty_bom_raw) : null,
+        use_std_packaging: !!m.use_std_packaging,
+        std_packaging_qty: Number(m.std_packaging_qty || m.product_std_packaging_qty || 0),
+        std_packaging_unit: m.std_packaging_unit || m.product_std_packaging_unit || "",
+        is_rounded_up: !!m.is_rounded_up,
+        qty_required: remaining,
         supplier_id: "",
-        qty_to_issue: Math.max(0, Number(m.qty_required) - Number(m.qty_issued))
+        qty_to_issue: remaining
       };
     });
-    
+
     setIssDetails(details);
     setIsIssuanceModalOpen(true);
   };
@@ -1040,8 +1168,8 @@ export default function WorkOrderPage() {
 
     // 3. Check if completed by status or by target qty achieved
     if (
-      wo.status === "Completed" || 
-      wo.status === "Selesai" || 
+      wo.status === "Completed" ||
+      wo.status === "Selesai" ||
       (totalReceivedFG > 0 && totalReceivedFG >= Number(wo.target_qty))
     ) {
       return {
@@ -1130,27 +1258,39 @@ export default function WorkOrderPage() {
         const wo = res.data.data;
         setIsEditing(true);
         setEditingWoId(String(wo.id));
-        
+
         setWoDate(wo.date);
         setWoTargetQty(Number(wo.target_qty) || 1);
         setWoNote(wo.note || wo.reference);
-        
-        const mappedMaterials = (wo.materials || []).map((m: any) => {
+
+        const mappedMaterials = (wo.materials || []).map((m: any, idx: number) => {
           const targetQtyVal = Number(wo.target_qty) || 1;
-          const qtyBomVal = targetQtyVal > 0 ? Number(m.qty_required) / targetQtyVal : 0;
+          const rawQtyVal = m.qty_bom_raw !== null && m.qty_bom_raw !== undefined
+            ? Number(m.qty_bom_raw)
+            : Number(m.qty_required);
+          const qtyBomVal = targetQtyVal > 0 ? rawQtyVal / targetQtyVal : 0;
+          const stdPackQty = Number(m.std_packaging_qty || m.product_std_packaging_qty || 0);
+          const stdPackUnit = String(m.std_packaging_unit || m.product_std_packaging_unit || "").toUpperCase();
           return {
+            id: m.id ? String(m.id) : idx.toString(),
             product_id: m.product_id,
             product_code: m.product_code,
             product_name: m.product_name,
+            unit: m.product_unit || "Pcs",
             qty_bom: isNaN(qtyBomVal) ? 0 : qtyBomVal,
+            qty_bom_raw: rawQtyVal,
             qty_required: Number(m.qty_required),
             price: Number(m.price) || 0,
             warehouse_code: m.warehouse_code || "GPR",
-            item_type: m.item_type || "RAW"
+            item_type: m.item_type || "RAW",
+            use_std_packaging: !!m.use_std_packaging,
+            std_packaging_qty: stdPackQty,
+            std_packaging_unit: stdPackUnit,
+            is_rounded_up: !!m.is_rounded_up
           };
         });
         setWoMaterials(mappedMaterials);
-        
+
         const matchedBom = bomsList.find(bom => bom.finished_good_code === wo.product_code);
         if (matchedBom) {
           setSelectedBomId(String(matchedBom.id));
@@ -1159,14 +1299,14 @@ export default function WorkOrderPage() {
           setSelectedBomId("");
           setSelectedBomDetail(null);
         }
-        
+
         setSelectedSoId(wo.sales_order_id || "");
         setSelectedSoRef("");
         setTargetWarehouseId(wo.target_warehouse_id ? String(wo.target_warehouse_id) : "");
         setSelectedDeptId(wo.department_id ? String(wo.department_id) : "");
         setSelectedTipeBarangJadi(wo.tipe_barang_jadi || "FG");
         setSelectedProId(wo.pro ? String(wo.pro.id) : "");
-        
+
         setIsCreating(true);
       }
     } catch (err) {
@@ -1194,15 +1334,23 @@ export default function WorkOrderPage() {
     const printWindow = window.open("", "_blank");
     if (!printWindow) return;
 
-    const materialsHtml = (wo.materials || []).map((m: any) => `
+    const materialsHtml = (wo.materials || []).map((m: any) => {
+      const stdQty = Number(m.std_packaging_qty || m.product_std_packaging_qty || 0);
+      const stdUnit = m.std_packaging_unit || m.product_std_packaging_unit || "PACK";
+      const packs = m.use_std_packaging && stdQty > 0 ? getPackCount(Number(m.qty_required), stdQty) : 0;
+      const notes: string[] = [];
+      if (m.use_std_packaging && stdQty > 0) notes.push(`Std Pack: ${packs} ${stdUnit} (@ ${stdQty})`);
+      if (m.is_rounded_up && m.qty_bom_raw !== null && m.qty_bom_raw !== undefined) notes.push(`Bulat ↑ dari ${Number(m.qty_bom_raw)}`);
+      return `
       <tr style="border-bottom: 1px solid #e2e8f0;">
         <td style="padding: 10px; font-size: 11px;">${m.product_code}</td>
-        <td style="padding: 10px; font-size: 11px;">${m.product_name}</td>
+        <td style="padding: 10px; font-size: 11px;">${m.product_name}${notes.length ? `<div style="font-size: 9px; color: #0284c7; margin-top: 2px;">${notes.join(" • ")}</div>` : ""}</td>
         <td style="padding: 10px; font-size: 11px; text-align: center;">${Number(m.qty_required)}</td>
         <td style="padding: 10px; font-size: 11px; text-align: center;">${Number(m.qty_issued)}</td>
         <td style="padding: 10px; font-size: 11px; text-align: center;">${m.product_unit || 'Pcs'}</td>
       </tr>
-    `).join("");
+    `;
+    }).join("");
 
     printWindow.document.write(`
       <html>
@@ -1357,9 +1505,9 @@ export default function WorkOrderPage() {
 
   return (
     <div className="p-8 space-y-8 bg-[#f8fafc] min-h-screen animate-in fade-in duration-500">
-      
+
       {/* Back navigation */}
-      <button 
+      <button
         onClick={() => {
           if (isCreating) {
             setIsCreating(false);
@@ -1387,7 +1535,7 @@ export default function WorkOrderPage() {
             Pantau rencana perakitan produksi dan permintaan pengeluaran bahan baku dari MATKOM ke PROD.
           </p>
         </div>
-        
+
         {!isCreating && (
           <button
             onClick={() => {
@@ -1419,7 +1567,7 @@ export default function WorkOrderPage() {
       {isCreating ? (
         /* ================= FULL PAGE CREATOR ================= */
         <div className="bg-white rounded-[2.5rem] border border-gray-100 shadow-sm p-8 space-y-8 animate-in fade-in duration-300">
-          
+
           {/* Form Header */}
           <div className="flex justify-between items-center border-b border-gray-100 pb-4">
             <div className="flex items-center gap-3">
@@ -1482,7 +1630,7 @@ export default function WorkOrderPage() {
           {/* Form Fields Grid */}
           <div className="bg-[#f8fafc] p-6 rounded-3xl border border-gray-100 space-y-6">
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-              
+
               {/* Note 1: Kode BOM with target product name displayed to its right */}
               <div className="md:col-span-2 space-y-2">
                 <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Kode BOM</label>
@@ -1501,7 +1649,7 @@ export default function WorkOrderPage() {
                   <button type="button" className="p-3 bg-blue-600 hover:bg-blue-700 text-white rounded-2xl flex items-center justify-center transition-all h-12">
                     <Search size={16} />
                   </button>
-                  
+
                   {/* Selected Item Product Name next to BOM Code */}
                   <div className={`flex-1 px-4 py-3 border rounded-2xl text-xs font-black truncate h-12 flex items-center ${selectedBomDetail ? "bg-orange-50 text-orange-700 border-orange-100" : "bg-gray-100 text-gray-400 border-gray-200"}`}>
                     {selectedBomDetail ? selectedBomDetail.finished_good_name : "Nama Item..."}
@@ -1608,11 +1756,23 @@ export default function WorkOrderPage() {
 
           {/* Formula Dari B.O.M. Table Card */}
           <div className="border border-slate-200 rounded-3xl overflow-hidden shadow-sm">
-            <div className="bg-[#1e293b] text-white px-6 py-4 font-black text-xs uppercase tracking-wider flex items-center gap-2">
-              <Layers size={14} /> Formula Dari B.O.M.
+            <div className="bg-[#1e293b] text-white px-6 py-4 font-black text-xs uppercase tracking-wider flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Layers size={14} /> Formula Dari B.O.M.
+              </div>
+              {woMaterials.length > 0 && (
+                <div className="flex items-center gap-4 text-[10px] font-bold normal-case tracking-normal text-slate-300">
+                  <span>
+                    <strong className="text-sky-300">Std. Pack</strong>: kelipatan kemasan utuh
+                  </span>
+                  <span>
+                    <strong className="text-amber-300">Bulatkan ↑</strong>: bulatkan ke atas (cth: 5,68 → 6)
+                  </span>
+                </div>
+              )}
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse min-w-[950px]">
+              <table className="w-full text-left border-collapse min-w-[1180px]">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200">
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">Gudang (+)</th>
@@ -1621,6 +1781,33 @@ export default function WorkOrderPage() {
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">Nama</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">U/M</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-center">Qty. BOM</th>
+                    <th className="px-3 py-3 text-[10px] font-black text-sky-700 uppercase tracking-wider text-center">
+                      <label className="inline-flex flex-col items-center gap-1 cursor-pointer select-none" title="Pilih semua material yang memiliki Standard Packaging">
+                        <span>Std. Pack</span>
+                        <input
+                          type="checkbox"
+                          className="w-4 h-4 accent-sky-600 rounded cursor-pointer"
+                          disabled={woMaterials.filter(m => Number(m.std_packaging_qty || 0) > 0).length === 0}
+                          checked={
+                            woMaterials.filter(m => Number(m.std_packaging_qty || 0) > 0).length > 0 &&
+                            woMaterials.filter(m => Number(m.std_packaging_qty || 0) > 0).every(m => m.use_std_packaging)
+                          }
+                          onChange={(e) => handleToggleAllStdPackaging(e.target.checked)}
+                        />
+                      </label>
+                    </th>
+                    <th className="px-3 py-3 text-[10px] font-black text-amber-700 uppercase tracking-wider text-center">
+                      <label className="inline-flex flex-col items-center gap-1 cursor-pointer select-none" title="Bulatkan ke atas semua kebutuhan material">
+                        <span>Bulatkan ↑</span>
+                        <input
+                          type="checkbox"
+                          className="w-4 h-4 accent-amber-500 rounded cursor-pointer"
+                          disabled={woMaterials.length === 0}
+                          checked={woMaterials.length > 0 && woMaterials.every(m => m.is_rounded_up)}
+                          onChange={(e) => handleToggleAllRoundUp(e.target.checked)}
+                        />
+                      </label>
+                    </th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-center">Qty. W.O.</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-right">Harga</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-right">Jumlah</th>
@@ -1630,96 +1817,165 @@ export default function WorkOrderPage() {
                 <tbody className="divide-y divide-slate-100">
                   {woMaterials.length === 0 ? (
                     <tr>
-                      <td colSpan={10} className="px-4 py-12 text-center text-xs font-bold text-slate-400 uppercase tracking-widest bg-slate-50/20">
+                      <td colSpan={12} className="px-4 py-12 text-center text-xs font-bold text-slate-400 uppercase tracking-widest bg-slate-50/20">
                         Pilih Kode BOM di atas untuk memuat formula bahan baku
                       </td>
                     </tr>
                   ) : (
-                    woMaterials.map((item, idx) => (
-                      <tr key={item.id} className="hover:bg-slate-50/40">
-                        <td className="px-3 py-2">
-                          <select
-                            value={item.warehouse_code}
-                            onChange={(e) => handleBomItemChange(idx, "warehouse_code", e.target.value)}
-                            className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
-                          >
-                            <option value="GPR">GPR</option>
-                            <option value="MATKOM">MATKOM</option>
-                          </select>
-                        </td>
-                        <td className="px-3 py-2">
-                          <select
-                            value={item.item_type}
-                            onChange={(e) => handleBomItemChange(idx, "item_type", e.target.value)}
-                            className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
-                          >
-                            <option value="RAW">RAW</option>
-                          </select>
-                        </td>
-                        <td className="px-3 py-2">
-                          <input
-                            type="text"
-                            readOnly
-                            value={item.product_code}
-                            className="w-32 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-600"
-                          />
-                        </td>
-                        <td className="px-3 py-2">
-                          <input
-                            type="text"
-                            readOnly
-                            value={item.product_name}
-                            className="w-48 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 truncate"
-                          />
-                        </td>
-                        <td className="px-3 py-2">
-                          <select
-                            value={item.unit}
-                            onChange={(e) => handleBomItemChange(idx, "unit", e.target.value)}
-                            className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
-                          >
-                            <option value="PCS">PCS</option>
-                            <option value="KG">KG</option>
-                          </select>
-                        </td>
-                        <td className="px-3 py-2 text-center">
-                          <input
-                            type="number"
-                            readOnly
-                            value={item.qty_bom}
-                            className="w-20 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-center text-slate-600"
-                          />
-                        </td>
-                        <td className="px-3 py-2 text-center">
-                          <input
-                            type="number"
-                            value={item.qty_required}
-                            onChange={(e) => handleBomItemChange(idx, "qty_required", Number(e.target.value))}
-                            className="w-20 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-center outline-none focus:ring-2 focus:ring-orange-500/20"
-                          />
-                        </td>
-                        <td className="px-3 py-2 text-right">
-                          <input
-                            type="number"
-                            value={item.price}
-                            onChange={(e) => handleBomItemChange(idx, "price", Number(e.target.value))}
-                            className="w-28 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-right outline-none focus:ring-2 focus:ring-orange-500/20"
-                          />
-                        </td>
-                        <td className="px-3 py-2 text-right text-xs font-bold text-slate-700">
-                          {(item.qty_required * item.price).toLocaleString()}
-                        </td>
-                        <td className="px-3 py-2 text-center">
-                          <button
-                            type="button"
-                            onClick={() => handleRemoveBomItem(idx)}
-                            className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-xl transition-all"
-                          >
-                            <Trash2 size={14} />
-                          </button>
-                        </td>
-                      </tr>
-                    ))
+                    woMaterials.map((item, idx) => {
+                      const hasStdPack = Number(item.std_packaging_qty || 0) > 0;
+                      const packCount = item.use_std_packaging && hasStdPack
+                        ? getPackCount(Number(item.qty_required), Number(item.std_packaging_qty))
+                        : 0;
+                      const isModified = Math.abs(Number(item.qty_required) - Number(item.qty_bom_raw)) > 1e-6;
+                      return (
+                        <tr key={item.id} className="hover:bg-slate-50/40">
+                          <td className="px-3 py-2">
+                            <select
+                              value={item.warehouse_code}
+                              onChange={(e) => handleBomItemChange(idx, "warehouse_code", e.target.value)}
+                              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                            >
+                              <option value="GPR">GPR</option>
+                              <option value="MATKOM">MATKOM</option>
+                            </select>
+                          </td>
+                          <td className="px-3 py-2">
+                            <select
+                              value={item.item_type}
+                              onChange={(e) => handleBomItemChange(idx, "item_type", e.target.value)}
+                              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                            >
+                              <option value="RAW">RAW</option>
+                            </select>
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={item.product_code}
+                              className="w-32 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-600"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <input
+                              type="text"
+                              readOnly
+                              value={item.product_name}
+                              className="w-48 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 truncate"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <select
+                              value={item.unit}
+                              onChange={(e) => handleBomItemChange(idx, "unit", e.target.value)}
+                              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                            >
+                              <option value="PCS">PCS</option>
+                              <option value="KG">KG</option>
+                              {item.unit && item.unit !== "PCS" && item.unit !== "KG" && (
+                                <option value={item.unit}>{item.unit}</option>
+                              )}
+                            </select>
+                          </td>
+                          <td className="px-3 py-2 text-center">
+                            <input
+                              type="number"
+                              readOnly
+                              value={item.qty_bom}
+                              className="w-20 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-center text-slate-600"
+                            />
+                          </td>
+                          <td className="px-3 py-2 text-center">
+                            <div className="flex flex-col items-center gap-1">
+                              <input
+                                type="checkbox"
+                                className="w-4 h-4 accent-sky-600 rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                disabled={!hasStdPack}
+                                checked={!!item.use_std_packaging}
+                                onChange={(e) => handleBomItemChange(idx, "use_std_packaging", e.target.checked)}
+                                title={
+                                  hasStdPack
+                                    ? `Gunakan kelipatan ${item.std_packaging_qty} ${item.unit}/${item.std_packaging_unit || "PACK"}`
+                                    : "Standard Packaging belum diatur di Master Data Product"
+                                }
+                              />
+                              {hasStdPack ? (
+                                <span className="text-[9px] font-black text-sky-700 bg-sky-50 border border-sky-100 px-1.5 py-0.5 rounded whitespace-nowrap">
+                                  {item.std_packaging_qty}/{item.std_packaging_unit || "PACK"}
+                                </span>
+                              ) : (
+                                <span className="text-[8px] font-bold text-slate-400 whitespace-nowrap">
+                                  Belum diset
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-center">
+                            <div className="flex flex-col items-center gap-1">
+                              <input
+                                type="checkbox"
+                                className="w-4 h-4 accent-amber-500 rounded cursor-pointer"
+                                checked={!!item.is_rounded_up}
+                                onChange={(e) => handleBomItemChange(idx, "is_rounded_up", e.target.checked)}
+                                title={`Bulatkan ke atas (dari ${item.qty_bom_raw} → ${Math.ceil(Math.max(0, item.qty_bom_raw) - 1e-9)})`}
+                              />
+                              {item.is_rounded_up && (
+                                <span className="text-[9px] font-black text-amber-700 bg-amber-50 border border-amber-100 px-1.5 py-0.5 rounded whitespace-nowrap">
+                                  ↑ {Math.ceil(Math.max(0, item.qty_bom_raw) - 1e-9)}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-center">
+                            <div className="flex flex-col items-center gap-0.5">
+                              <input
+                                type="number"
+                                step="any"
+                                value={item.qty_required}
+                                onChange={(e) => handleBomItemChange(idx, "qty_required", Number(e.target.value))}
+                                className={`w-24 px-3 py-1.5 border rounded-xl text-xs font-black text-center outline-none focus:ring-2 focus:ring-orange-500/20 ${item.use_std_packaging
+                                    ? "bg-sky-50 border-sky-200 text-sky-800"
+                                    : item.is_rounded_up
+                                      ? "bg-amber-50 border-amber-200 text-amber-800"
+                                      : "bg-white border-slate-200 text-slate-900"
+                                  }`}
+                              />
+                              {isModified && (
+                                <span className="text-[9px] font-bold text-slate-500 whitespace-nowrap">
+                                  BOM: {Number(item.qty_bom_raw)}
+                                </span>
+                              )}
+                              {item.use_std_packaging && hasStdPack && (
+                                <span className="text-[9px] font-black text-sky-700 whitespace-nowrap">
+                                  = {packCount} {item.std_packaging_unit || "PACK"}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            <input
+                              type="number"
+                              value={item.price}
+                              onChange={(e) => handleBomItemChange(idx, "price", Number(e.target.value))}
+                              className="w-28 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-right outline-none focus:ring-2 focus:ring-orange-500/20"
+                            />
+                          </td>
+                          <td className="px-3 py-2 text-right text-xs font-bold text-slate-700">
+                            {(item.qty_required * item.price).toLocaleString()}
+                          </td>
+                          <td className="px-3 py-2 text-center">
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveBomItem(idx)}
+                              className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-xl transition-all"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -1732,7 +1988,7 @@ export default function WorkOrderPage() {
               <Plus size={14} /> Tambahan Bahan Baku dan Biaya
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse min-w-[950px]">
+              <table className="w-full text-left border-collapse min-w-[1120px]">
                 <thead>
                   <tr className="bg-slate-50 border-b border-slate-200">
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">Tipe Barang</th>
@@ -1740,6 +1996,8 @@ export default function WorkOrderPage() {
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">Kode</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">Nama</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider">U/M</th>
+                    <th className="px-3 py-3 text-[10px] font-black text-sky-700 uppercase tracking-wider text-center">Std. Pack</th>
+                    <th className="px-3 py-3 text-[10px] font-black text-amber-700 uppercase tracking-wider text-center">Bulatkan ↑</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-center">Qty. W.O.</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-right">Harga</th>
                     <th className="px-4 py-3 text-[10px] font-black text-slate-500 uppercase tracking-wider text-right">Jumlah</th>
@@ -1749,7 +2007,7 @@ export default function WorkOrderPage() {
                 <tbody className="divide-y divide-slate-100">
                   {additionalMaterials.length === 0 ? (
                     <tr>
-                      <td colSpan={9} className="px-4 py-8 text-center text-xs font-bold text-slate-400">
+                      <td colSpan={11} className="px-4 py-8 text-center text-xs font-bold text-slate-400">
                         <button
                           type="button"
                           onClick={handleAddAdditionalRow}
@@ -1761,87 +2019,140 @@ export default function WorkOrderPage() {
                     </tr>
                   ) : (
                     <>
-                      {additionalMaterials.map((item, idx) => (
-                        <tr key={item.id} className="hover:bg-slate-50/40">
-                          <td className="px-3 py-2">
-                            <select
-                              value={item.item_type}
-                              onChange={(e) => handleAdditionalChange(idx, "item_type", e.target.value)}
-                              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
-                            >
-                              <option value="RAW">RAW</option>
-                            </select>
-                          </td>
-                          <td className="px-3 py-2">
-                            <select
-                              value={item.warehouse_code}
-                              onChange={(e) => handleAdditionalChange(idx, "warehouse_code", e.target.value)}
-                              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
-                            >
-                              <option value="GPR">GPR</option>
-                              <option value="MATKOM">MATKOM</option>
-                            </select>
-                          </td>
-                          <td className="px-3 py-2">
-                            <select
-                              value={item.product_code}
-                              onChange={(e) => handleAdditionalChange(idx, "product_code", e.target.value)}
-                              className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none w-36"
-                            >
-                              <option value="">-- Pilih Kode --</option>
-                              {allProducts.map(p => (
-                                <option key={p.id} value={p.product_code}>{p.product_code}</option>
-                              ))}
-                            </select>
-                          </td>
-                          <td className="px-3 py-2">
-                            <input
-                              type="text"
-                              readOnly
-                              value={item.product_name}
-                              className="w-48 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 truncate"
-                            />
-                          </td>
-                          <td className="px-3 py-2">
-                            <input
-                              type="text"
-                              readOnly
-                              value={item.unit}
-                              className="w-16 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-center text-slate-600"
-                            />
-                          </td>
-                          <td className="px-3 py-2 text-center">
-                            <input
-                              type="number"
-                              value={item.qty_required}
-                              onChange={(e) => handleAdditionalChange(idx, "qty_required", Number(e.target.value))}
-                              className="w-20 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-center outline-none focus:ring-2 focus:ring-orange-500/20"
-                            />
-                          </td>
-                          <td className="px-3 py-2 text-right">
-                            <input
-                              type="number"
-                              value={item.price}
-                              onChange={(e) => handleAdditionalChange(idx, "price", Number(e.target.value))}
-                              className="w-28 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-right outline-none focus:ring-2 focus:ring-orange-500/20"
-                            />
-                          </td>
-                          <td className="px-3 py-2 text-right text-xs font-bold text-slate-700">
-                            {(item.qty_required * item.price).toLocaleString()}
-                          </td>
-                          <td className="px-3 py-2 text-center">
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveAdditionalRow(idx)}
-                              className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-xl transition-all"
-                            >
-                              <Trash2 size={14} />
-                            </button>
-                          </td>
-                        </tr>
-                      ))}
+                      {additionalMaterials.map((item, idx) => {
+                        const hasStdPack = Number(item.std_packaging_qty || 0) > 0;
+                        const packCount = item.use_std_packaging && hasStdPack
+                          ? getPackCount(Number(item.qty_required), Number(item.std_packaging_qty))
+                          : 0;
+                        const rawVal = item.qty_bom_raw !== undefined ? Number(item.qty_bom_raw) : Number(item.qty_required || 0);
+                        return (
+                          <tr key={item.id} className="hover:bg-slate-50/40">
+                            <td className="px-3 py-2">
+                              <select
+                                value={item.item_type}
+                                onChange={(e) => handleAdditionalChange(idx, "item_type", e.target.value)}
+                                className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                              >
+                                <option value="RAW">RAW</option>
+                              </select>
+                            </td>
+                            <td className="px-3 py-2">
+                              <select
+                                value={item.warehouse_code}
+                                onChange={(e) => handleAdditionalChange(idx, "warehouse_code", e.target.value)}
+                                className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none"
+                              >
+                                <option value="GPR">GPR</option>
+                                <option value="MATKOM">MATKOM</option>
+                              </select>
+                            </td>
+                            <td className="px-3 py-2">
+                              <select
+                                value={item.product_code}
+                                onChange={(e) => handleAdditionalChange(idx, "product_code", e.target.value)}
+                                className="px-2.5 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold outline-none w-36"
+                              >
+                                <option value="">-- Pilih Kode --</option>
+                                {allProducts.map(p => (
+                                  <option key={p.id} value={p.product_code}>{p.product_code}</option>
+                                ))}
+                              </select>
+                            </td>
+                            <td className="px-3 py-2">
+                              <input
+                                type="text"
+                                readOnly
+                                value={item.product_name}
+                                className="w-48 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-slate-600 truncate"
+                              />
+                            </td>
+                            <td className="px-3 py-2">
+                              <input
+                                type="text"
+                                readOnly
+                                value={item.unit}
+                                className="w-16 px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs font-bold text-center text-slate-600"
+                              />
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <div className="flex flex-col items-center gap-1">
+                                <input
+                                  type="checkbox"
+                                  className="w-4 h-4 accent-sky-600 rounded cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                                  disabled={!hasStdPack}
+                                  checked={!!item.use_std_packaging}
+                                  onChange={(e) => handleAdditionalChange(idx, "use_std_packaging", e.target.checked)}
+                                />
+                                {hasStdPack ? (
+                                  <span className="text-[9px] font-black text-sky-700 bg-sky-50 border border-sky-100 px-1.5 py-0.5 rounded whitespace-nowrap">
+                                    {item.std_packaging_qty}/{item.std_packaging_unit || "PACK"}
+                                  </span>
+                                ) : (
+                                  <span className="text-[8px] font-bold text-slate-400 whitespace-nowrap">
+                                    Belum diset
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <input
+                                type="checkbox"
+                                className="w-4 h-4 accent-amber-500 rounded cursor-pointer"
+                                checked={!!item.is_rounded_up}
+                                onChange={(e) => handleAdditionalChange(idx, "is_rounded_up", e.target.checked)}
+                              />
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <div className="flex flex-col items-center gap-0.5">
+                                <input
+                                  type="number"
+                                  step="any"
+                                  value={item.qty_required}
+                                  onChange={(e) => handleAdditionalChange(idx, "qty_required", Number(e.target.value))}
+                                  className={`w-24 px-3 py-1.5 border rounded-xl text-xs font-bold text-center outline-none focus:ring-2 focus:ring-orange-500/20 ${item.use_std_packaging
+                                      ? "bg-sky-50 border-sky-200 text-sky-800 font-black"
+                                      : item.is_rounded_up
+                                        ? "bg-amber-50 border-amber-200 text-amber-800 font-black"
+                                        : "bg-white border-slate-200"
+                                    }`}
+                                />
+                                {Math.abs(Number(item.qty_required) - rawVal) > 1e-6 && (
+                                  <span className="text-[9px] font-bold text-slate-500 whitespace-nowrap">
+                                    Awal: {rawVal}
+                                  </span>
+                                )}
+                                {item.use_std_packaging && hasStdPack && (
+                                  <span className="text-[9px] font-black text-sky-700 whitespace-nowrap">
+                                    = {packCount} {item.std_packaging_unit || "PACK"}
+                                  </span>
+                                )}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <input
+                                type="number"
+                                value={item.price}
+                                onChange={(e) => handleAdditionalChange(idx, "price", Number(e.target.value))}
+                                className="w-28 px-3 py-1.5 bg-white border border-slate-200 rounded-xl text-xs font-bold text-right outline-none focus:ring-2 focus:ring-orange-500/20"
+                              />
+                            </td>
+                            <td className="px-3 py-2 text-right text-xs font-bold text-slate-700">
+                              {(item.qty_required * item.price).toLocaleString()}
+                            </td>
+                            <td className="px-3 py-2 text-center">
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveAdditionalRow(idx)}
+                                className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-xl transition-all"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </td>
+                          </tr>
+                        );
+                      })}
                       <tr>
-                        <td colSpan={9} className="px-4 py-3 bg-slate-50/20">
+                        <td colSpan={11} className="px-4 py-3 bg-slate-50/20">
                           <button
                             type="button"
                             onClick={handleAddAdditionalRow}
@@ -2004,7 +2315,7 @@ export default function WorkOrderPage() {
       ) : selectedWo ? (
         /* ================= SELECTED WO DETAIL PANEL (FULL SCREEN) ================= */
         <div className="bg-white border border-gray-100 rounded-[2.5rem] shadow-sm p-8 space-y-8 animate-in fade-in duration-300 w-full">
-          
+
           <div className="flex items-start justify-between border-b border-gray-100 pb-6 gap-4">
             <div>
               <div className="flex items-center gap-2">
@@ -2031,7 +2342,7 @@ export default function WorkOrderPage() {
                 moduleName="Work Order"
                 data={selectedWo}
               />
-              <button 
+              <button
                 onClick={() => setSelectedWo(null)}
                 className="flex items-center gap-1.5 px-4 py-2 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-xl text-xs font-black uppercase tracking-wider transition-all"
               >
@@ -2078,12 +2389,11 @@ export default function WorkOrderPage() {
           {/* ─── WO LIFECYCLE ACTION PANEL ─────────────────────────────────── */}
           <div className="border border-gray-200 rounded-3xl overflow-hidden shadow-sm">
             {/* Header */}
-            <div className={`px-5 py-4 font-black text-xs uppercase tracking-wider flex items-center justify-between ${
-              selectedWo.status === 'Running' ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white' :
-              selectedWo.status === 'Paused' ? 'bg-gradient-to-r from-orange-500 to-amber-500 text-white' :
-              selectedWo.status === 'Completed' ? 'bg-gradient-to-r from-gray-600 to-gray-700 text-white' :
-              'bg-gradient-to-r from-slate-700 to-slate-900 text-white'
-            }`}>
+            <div className={`px-5 py-4 font-black text-xs uppercase tracking-wider flex items-center justify-between ${selectedWo.status === 'Running' ? 'bg-gradient-to-r from-emerald-600 to-green-600 text-white' :
+                selectedWo.status === 'Paused' ? 'bg-gradient-to-r from-orange-500 to-amber-500 text-white' :
+                  selectedWo.status === 'Completed' ? 'bg-gradient-to-r from-gray-600 to-gray-700 text-white' :
+                    'bg-gradient-to-r from-slate-700 to-slate-900 text-white'
+              }`}>
               <div className="flex items-center gap-2">
                 <Activity size={14} />
                 <span>WO Control Panel — Run / Stop / Finish</span>
@@ -2109,12 +2419,11 @@ export default function WorkOrderPage() {
                       </div>
                       <div className="flex items-center gap-2">
                         {/* MPP Status Badge */}
-                        <span className={`px-2.5 py-1 text-[9px] font-black rounded-full uppercase tracking-wider ${
-                          mpp.status === 'Berjalan' ? 'bg-emerald-100 text-emerald-700 animate-pulse' :
-                          mpp.status === 'Selesai' ? 'bg-gray-100 text-gray-500' :
-                          mpp.status === 'Pause' ? 'bg-orange-100 text-orange-600' :
-                          'bg-blue-50 text-blue-600'
-                        }`}>{mpp.status}</span>
+                        <span className={`px-2.5 py-1 text-[9px] font-black rounded-full uppercase tracking-wider ${mpp.status === 'Berjalan' ? 'bg-emerald-100 text-emerald-700 animate-pulse' :
+                            mpp.status === 'Selesai' ? 'bg-gray-100 text-gray-500' :
+                              mpp.status === 'Pause' ? 'bg-orange-100 text-orange-600' :
+                                'bg-blue-50 text-blue-600'
+                          }`}>{mpp.status}</span>
                         {/* Finish per MPP item */}
                         {mpp.status !== 'Selesai' && selectedWo.status === 'Running' && (
                           <button
@@ -2190,18 +2499,35 @@ export default function WorkOrderPage() {
                 <Layers size={14} className="text-orange-500" /> Bill of Materials (Bahan Baku)
               </h3>
             </div>
-            
+
             <div className="space-y-3">
               {selectedWo.materials?.map((m: any) => {
-                const percent = Math.min(100, Math.round((Number(m.qty_issued) / Number(m.qty_required)) * 100));
+                const percent = Number(m.qty_required) > 0
+                  ? Math.min(100, Math.round((Number(m.qty_issued) / Number(m.qty_required)) * 100))
+                  : 0;
+                const stdQty = Number(m.std_packaging_qty || m.product_std_packaging_qty || 0);
+                const stdUnit = m.std_packaging_unit || m.product_std_packaging_unit || "PACK";
+                const packs = m.use_std_packaging && stdQty > 0 ? getPackCount(Number(m.qty_required), stdQty) : 0;
                 return (
                   <div key={m.id} className="border border-gray-100 p-4 rounded-2xl flex flex-col gap-2 hover:border-gray-200 transition-colors">
-                    <div className="flex justify-between items-start">
+                    <div className="flex justify-between items-start gap-4">
                       <div>
                         <p className="font-bold text-gray-700 text-sm">{m.product_name}</p>
                         <p className="text-[10px] font-black text-gray-400 uppercase tracking-wider">{m.product_code}</p>
+                        <div className="flex flex-wrap gap-1.5 mt-1.5">
+                          {!!m.use_std_packaging && stdQty > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200 text-[9px] font-black uppercase tracking-wider">
+                              Std. Pack: {packs} {stdUnit} (@ {stdQty} {m.product_unit || "Pcs"})
+                            </span>
+                          )}
+                          {!!m.is_rounded_up && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[9px] font-black uppercase tracking-wider">
+                              Bulatkan ↑ {m.qty_bom_raw !== null && m.qty_bom_raw !== undefined ? `(BOM: ${Number(m.qty_bom_raw)})` : ""}
+                            </span>
+                          )}
+                        </div>
                       </div>
-                      <div className="text-right">
+                      <div className="text-right shrink-0">
                         <p className="text-xs font-bold text-gray-500">
                           Required: <span className="font-black text-gray-900">{Number(m.qty_required)}</span> {m.product_unit || "Pcs"}
                         </p>
@@ -2211,7 +2537,7 @@ export default function WorkOrderPage() {
                       </div>
                     </div>
                     <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden mt-1 flex">
-                      <div 
+                      <div
                         className="bg-orange-500 h-full transition-all duration-500"
                         style={{ width: `${percent}%` }}
                       ></div>
@@ -2271,24 +2597,42 @@ export default function WorkOrderPage() {
                         )}
                       </div>
                     </div>
-                    
+
                     <div className="p-4 bg-white space-y-2 divide-y divide-gray-50">
-                      {iss.details?.map((det: any, dIdx: number) => (
-                        <div key={dIdx} className="flex justify-between items-center py-2 text-xs">
-                          <div>
-                            <p className="font-bold text-gray-700">{det.product_name}</p>
-                            {det.supplier_name && (
-                              <p className="text-[9px] font-black text-orange-600 uppercase tracking-widest mt-0.5">
-                                Vendor: {det.supplier_name}
-                              </p>
-                            )}
+                      {iss.details?.map((det: any, dIdx: number) => {
+                        const unitLabel = det.product_unit || "Pcs";
+                        const stdQty = Number(det.std_packaging_qty || det.product_std_packaging_qty || 0);
+                        const stdUnit = det.std_packaging_unit || det.product_std_packaging_unit || "PACK";
+                        const packs = det.use_std_packaging && stdQty > 0 ? getPackCount(Number(det.qty_to_issue), stdQty) : 0;
+                        return (
+                          <div key={dIdx} className="flex justify-between items-center py-2 text-xs">
+                            <div>
+                              <p className="font-bold text-gray-700">{det.product_name}</p>
+                              <div className="flex flex-wrap gap-1.5 mt-0.5">
+                                {det.supplier_name && (
+                                  <p className="text-[9px] font-black text-orange-600 uppercase tracking-widest">
+                                    Vendor: {det.supplier_name}
+                                  </p>
+                                )}
+                                {!!det.use_std_packaging && stdQty > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-sky-50 text-sky-700 border border-sky-100 text-[9px] font-black uppercase">
+                                    {packs} {stdUnit} (@ {stdQty} {unitLabel})
+                                  </span>
+                                )}
+                                {!!det.is_rounded_up && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-100 text-[9px] font-black uppercase">
+                                    Bulat ↑
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div className="text-right">
+                              <p className="font-black text-gray-900">{Number(det.qty_to_issue)} {unitLabel}</p>
+                              <p className="text-[8px] font-bold text-gray-400 uppercase tracking-wider">Qty Issued</p>
+                            </div>
                           </div>
-                          <div className="text-right">
-                            <p className="font-black text-gray-900">{Number(det.qty_to_issue)}</p>
-                            <p className="text-[8px] font-bold text-gray-400 uppercase tracking-wider">Qty Issued</p>
-                          </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   </div>
                 ))}
@@ -2392,7 +2736,7 @@ export default function WorkOrderPage() {
       ) : (
         /* ================= TABLE LIST VIEW (FULL SCREEN) ================= */
         <div className="bg-white rounded-[2.5rem] border border-gray-100 shadow-sm overflow-hidden min-h-[500px] flex flex-col w-full animate-in fade-in duration-300">
-          
+
           <div className="p-6 border-b border-gray-100 flex items-center justify-between gap-4">
             <div className="relative flex-1">
               <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
@@ -2431,8 +2775,8 @@ export default function WorkOrderPage() {
                     </td>
                   </tr>
                 ) : workOrders.map((wo) => (
-                  <tr 
-                    key={wo.id} 
+                  <tr
+                    key={wo.id}
                     onClick={() => viewWoDetails(wo.id)}
                     className="cursor-pointer transition-colors hover:bg-gray-50/60"
                   >
@@ -2521,7 +2865,7 @@ export default function WorkOrderPage() {
                   <p className="text-xs text-gray-400 font-bold mt-0.5">Alokasikan stock spesifik per-vendor untuk perakitan</p>
                 </div>
               </div>
-              <button 
+              <button
                 onClick={() => setIsIssuanceModalOpen(false)}
                 className="text-gray-400 hover:text-gray-600 font-bold"
               >
@@ -2535,7 +2879,7 @@ export default function WorkOrderPage() {
               </div>
             ) : (
               <form onSubmit={handleCreateIssuance} className="space-y-6">
-                
+
                 <div className="grid grid-cols-2 gap-4">
                   <div className="space-y-2">
                     <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Tanggal Keluar</label>
@@ -2577,10 +2921,22 @@ export default function WorkOrderPage() {
                             <div>
                               <p className="font-black text-gray-800 text-sm">{det.product_name}</p>
                               <p className="text-[10px] font-black text-gray-400 uppercase tracking-wider">{det.product_code}</p>
+                              <div className="flex flex-wrap gap-1.5 mt-1">
+                                {!!det.use_std_packaging && Number(det.std_packaging_qty || 0) > 0 && (
+                                  <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-700 border border-sky-200 text-[9px] font-black uppercase">
+                                    Std. Pack: {getPackCount(Number(det.qty_to_issue), Number(det.std_packaging_qty))} {det.std_packaging_unit || "PACK"} (@ {Number(det.std_packaging_qty)} {det.product_unit || "Pcs"})
+                                  </span>
+                                )}
+                                {!!det.is_rounded_up && (
+                                  <span className="px-2 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200 text-[9px] font-black uppercase">
+                                    Bulatkan ↑ {det.qty_bom_raw !== null && det.qty_bom_raw !== undefined ? `(BOM: ${Number(det.qty_bom_raw)})` : ""}
+                                  </span>
+                                )}
+                              </div>
                             </div>
                             <div className="flex gap-4 text-xs font-bold text-gray-500">
                               <div>
-                                Sisa kebutuhan WO: <span className="font-black text-gray-900">{Number(det.qty_required)} Pcs</span>
+                                Sisa kebutuhan WO: <span className="font-black text-gray-900">{Number(det.qty_required)} {det.product_unit || "Pcs"}</span>
                               </div>
                             </div>
                           </div>
@@ -2590,7 +2946,7 @@ export default function WorkOrderPage() {
                               <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest">
                                 {isMultiVendor ? "Pilih Vendor / Stok Khusus (MATKOM)" : "Stok Komponen Global"}
                               </label>
-                              
+
                               {isMultiVendor ? (
                                 <select
                                   value={det.supplier_id}
@@ -2607,7 +2963,7 @@ export default function WorkOrderPage() {
                                 </select>
                               ) : (
                                 <div className="px-4 py-2.5 bg-gray-100 rounded-xl text-xs font-bold text-gray-500">
-                                  {componentStocks.length > 0 
+                                  {componentStocks.length > 0
                                     ? `Global Stock (Gudang Utama): ${Number(componentStocks[0].qty_system)} Pcs`
                                     : "Tidak ada stock di MATKOM"}
                                 </div>
@@ -2627,7 +2983,7 @@ export default function WorkOrderPage() {
                                   required
                                   className="w-full px-4 py-2 bg-white border border-gray-200 rounded-xl text-xs font-black outline-none focus:ring-2 focus:ring-blue-500/20 focus:border-blue-500 transition-all text-center h-[38px]"
                                 />
-                                <span className="text-xs font-bold text-gray-400 uppercase">Pcs</span>
+                                <span className="text-xs font-bold text-gray-400 uppercase">{det.product_unit || "Pcs"}</span>
                               </div>
                             </div>
                           </div>

@@ -402,7 +402,7 @@ export default function ApprovalSettingsPage() {
                     Type Name
                   </th>
                   <th className="px-6 py-4 text-left text-xs font-semibold text-gray-500 uppercase tracking-wider">
-                    Target Tabel / Mode
+                    Menu ERP / Mode
                   </th>
                   <th className="px-6 py-4 text-center text-xs font-semibold text-gray-500 uppercase tracking-wider">
                     Action
@@ -440,10 +440,10 @@ export default function ApprovalSettingsPage() {
                         {type.approval_name}
                       </td>
                       <td className="px-6 py-4 whitespace-nowrap text-xs">
-                        {type.target_table ? (
+                        {type.menu_label || type.target_table ? (
                           <div className="flex items-center gap-2">
-                            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-mono font-bold border border-slate-200">
-                              {type.target_table}
+                            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 font-semibold border border-slate-200">
+                              {type.menu_label || type.target_table}
                             </span>
                             {type.auto_trigger ? (
                               <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-bold uppercase text-[10px]">

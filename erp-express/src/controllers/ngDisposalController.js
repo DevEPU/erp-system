@@ -1,4 +1,6 @@
 const db = require('../config/db');
+const stockService = require('../services/stockService');
+const accountingService = require('../services/accountingService');
 
 // Utility for BigInt & Date serialization
 const serialize = (data) => {
@@ -10,7 +12,7 @@ const serialize = (data) => {
         for (const [k, v] of Object.entries(obj)) {
             if (typeof v === 'bigint') newObj[k] = v.toString();
             else if (v instanceof Date) {
-                const Y = v.getFullYear(), M = String(v.getMonth()+1).padStart(2,'0'), D = String(v.getDate()).padStart(2,'0');
+                const Y = v.getFullYear(), M = String(v.getMonth() + 1).padStart(2, '0'), D = String(v.getDate()).padStart(2, '0');
                 newObj[k] = `${Y}-${M}-${D}`;
             } else if (typeof v === 'object') newObj[k] = transform(v);
             else newObj[k] = v;
@@ -44,56 +46,21 @@ async function generateDisposalReference(connection, typeCode) {
     return `${prefix}${String(sequence).padStart(4, '0')}`;
 }
 
-// Helper: Adjust Stock in warehouse_stocks and product_locations with condition
-async function adjustWarehouseStockWithCondition(connection, productId, warehouseId, qty, condition = 'OK', supplierId = null) {
-    const qtyVal = Number(qty);
-    if (qtyVal === 0) return;
-
-    // 1. Update or Insert warehouse_stocks with condition
-    let wsQuery = 'SELECT id, qty_stock FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ? AND stock_condition = ?';
-    let wsParams = [productId, warehouseId, condition];
-    if (supplierId !== null) {
-        wsQuery += ' AND supplier_id = ?';
-        wsParams.push(supplierId);
-    } else {
-        wsQuery += ' AND (supplier_id IS NULL OR supplier_id = 0)';
-    }
-
-    const [wsRows] = await connection.execute(wsQuery, wsParams);
-    if (wsRows.length > 0) {
-        await connection.execute(
-            'UPDATE warehouse_stocks SET qty_stock = GREATEST(0, qty_stock + ?), updated_at = NOW() WHERE id = ?',
-            [qtyVal, wsRows[0].id]
-        );
-    } else if (qtyVal > 0) {
-        await connection.execute(
-            'INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, stock_condition, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-            [productId, warehouseId, supplierId, Math.max(0, qtyVal), condition]
-        );
-    }
-
-    // 2. Update product_locations
-    const [locRows] = await connection.execute(
-        'SELECT id, stock FROM product_locations WHERE product_id = ? AND warehouse_id = ?',
+async function resolveWarehouseNgAvailable(connection, productId, warehouseId, preferCondition = 'NG') {
+    const [rows] = await connection.execute(
+        `SELECT COALESCE(stock_condition, 'OK') as cond, COALESCE(SUM(qty_stock), 0) as qty
+         FROM warehouse_stocks
+         WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') IN ('NG', 'Quarantine', 'Hold')
+         GROUP BY COALESCE(stock_condition, 'OK')`,
         [productId, warehouseId]
     );
-    if (locRows.length > 0) {
-        await connection.execute(
-            'UPDATE product_locations SET stock = GREATEST(0, stock + ?), updated_at = NOW() WHERE id = ?',
-            [qtyVal, locRows[0].id]
-        );
-    } else if (qtyVal > 0) {
-        await connection.execute(
-            'INSERT INTO product_locations (product_id, warehouse_id, aisle, stock, created_at, updated_at) VALUES (?, ?, "A1", ?, NOW(), NOW())',
-            [productId, warehouseId, Math.max(0, qtyVal)]
-        );
-    }
-
-    // 3. Sync products total quantity
-    await connection.execute(
-        'UPDATE products SET product_quantity = (SELECT COALESCE(SUM(qty_stock), 0) FROM warehouse_stocks WHERE product_id = ?), updated_at = NOW() WHERE id = ?',
-        [productId, productId]
-    );
+    const map = {};
+    for (const r of rows) map[r.cond] = Number(r.qty || 0);
+    if ((map[preferCondition] || 0) > 0) return preferCondition;
+    if ((map['NG'] || 0) > 0) return 'NG';
+    if ((map['Quarantine'] || 0) > 0) return 'Quarantine';
+    if ((map['Hold'] || 0) > 0) return 'Hold';
+    return preferCondition;
 }
 
 // ============================================
@@ -101,22 +68,33 @@ async function adjustWarehouseStockWithCondition(connection, productId, warehous
 // ============================================
 exports.getDisposals = async (req, res) => {
     try {
-        const { disposal_type, status, source_type, action_taken, search, limit = 50, page = 1 } = req.query;
+        const { disposal_type, status, source_type, action_taken, search, product_id, limit = 50, page = 1 } = req.query;
         const offset = (parseInt(page) - 1) * parseInt(limit);
 
         let query = `
             SELECT d.*, 
                    p.product_name, p.product_code, p.product_unit, p.product_type,
+                   COALESCE(NULLIF(d.ng_unit_cost, 0), NULLIF(p.purchase_price, 0), p.product_price, 0) as effective_ng_unit_cost,
+                   CASE WHEN COALESCE(d.ng_total_value, 0) > 0 THEN d.ng_total_value
+                        ELSE ROUND(d.qty * COALESCE(NULLIF(d.ng_unit_cost, 0), NULLIF(p.purchase_price, 0), p.product_price, 0), 2)
+                   END as computed_ng_value,
                    wo.reference as wo_reference,
-                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code
+                   sw.name as source_warehouse_name, sw.short_name as source_warehouse_short,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit,
+                   COALESCE(NULLIF(d.regrind_unit_cost, 0), NULLIF(rp.purchase_price, 0), rp.product_price, 0) as effective_regrind_unit_cost
             FROM ng_disposals d
             JOIN products p ON d.product_id = p.id
             LEFT JOIN work_orders wo ON d.work_order_id = wo.id
+            LEFT JOIN warehouses sw ON d.source_warehouse_id = sw.id
             LEFT JOIN products rp ON d.regrind_product_id = rp.id
             WHERE 1=1
         `;
         const params = [];
 
+        if (product_id) {
+            query += ' AND (d.product_id = ? OR d.regrind_product_id = ?)';
+            params.push(Number(product_id), Number(product_id));
+        }
         if (disposal_type && disposal_type !== 'all') {
             query += ' AND d.disposal_type = ?';
             params.push(disposal_type);
@@ -134,8 +112,8 @@ exports.getDisposals = async (req, res) => {
             params.push(action_taken);
         }
         if (search) {
-            query += ' AND (d.reference_no LIKE ? OR p.product_name LIKE ? OR wo.reference LIKE ?)';
-            params.push(`%${search}%`, `%${search}%`, `%${search}%`);
+            query += ' AND (d.reference_no LIKE ? OR p.product_name LIKE ? OR p.product_code LIKE ? OR wo.reference LIKE ?)';
+            params.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
         }
 
         query += ' ORDER BY d.id DESC LIMIT ? OFFSET ?';
@@ -143,9 +121,12 @@ exports.getDisposals = async (req, res) => {
 
         const [rows] = await db.query(query, params);
 
-        // Count total
         let countQuery = 'SELECT COUNT(*) as total FROM ng_disposals d JOIN products p ON d.product_id = p.id LEFT JOIN work_orders wo ON d.work_order_id = wo.id WHERE 1=1';
         const countParams = [];
+        if (product_id) {
+            countQuery += ' AND (d.product_id = ? OR d.regrind_product_id = ?)';
+            countParams.push(Number(product_id), Number(product_id));
+        }
         if (disposal_type && disposal_type !== 'all') {
             countQuery += ' AND d.disposal_type = ?';
             countParams.push(disposal_type);
@@ -163,8 +144,8 @@ exports.getDisposals = async (req, res) => {
             countParams.push(action_taken);
         }
         if (search) {
-            countQuery += ' AND (d.reference_no LIKE ? OR p.product_name LIKE ? OR wo.reference LIKE ?)';
-            countParams.push(`%${search}%`, `%${search}%`, `%${search}%`);
+            countQuery += ' AND (d.reference_no LIKE ? OR p.product_name LIKE ? OR p.product_code LIKE ? OR wo.reference LIKE ?)';
+            countParams.push(`%${search}%`, `%${search}%`, `%${search}%`, `%${search}%`);
         }
         const [[{ total }]] = await db.query(countQuery, countParams);
 
@@ -187,11 +168,13 @@ exports.getDisposalById = async (req, res) => {
                    wo.reference as wo_reference, wo.target_qty as wo_target_qty,
                    wo.parent_product_id as wo_product_id,
                    wp.product_name as wo_product_name,
-                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code,
+                   sw.name as source_warehouse_name, sw.short_name as source_warehouse_short,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit,
                    po.qty_ok as production_qty_ok, po.qty_ng as production_qty_ng, po.ng_type as production_ng_type
             FROM ng_disposals d
             JOIN products p ON d.product_id = p.id
             LEFT JOIN work_orders wo ON d.work_order_id = wo.id
+            LEFT JOIN warehouses sw ON d.source_warehouse_id = sw.id
             LEFT JOIN products wp ON wo.parent_product_id = wp.id
             LEFT JOIN products rp ON d.regrind_product_id = rp.id
             LEFT JOIN production_outputs po ON d.source_id = po.id AND d.source_type = 'Production'
@@ -217,31 +200,34 @@ exports.createFromProduction = async (req, res) => {
     try {
         await connection.beginTransaction();
 
-        const { production_output_id, work_order_id, product_id, qty, reason, action_taken, notes } = req.body;
+        const { production_output_id, work_order_id, product_id, qty, reason, action_taken, notes, source_warehouse_id } = req.body;
 
         if (!production_output_id || !product_id || !qty || !action_taken) {
             return res.status(400).json({ message: 'Harap isi semua field yang diperlukan.' });
         }
 
-        // Validate production output exists
         const [poRows] = await connection.execute(
             'SELECT po.*, pro.wo_id FROM production_outputs po LEFT JOIN planning_produksi pro ON po.pro_id = pro.id WHERE po.id = ?',
             [production_output_id]
         );
         const resolvedWoId = work_order_id || poRows[0]?.wo_id || null;
+        const originWh = Number(source_warehouse_id || 2);
 
-        // Determine disposal type based on product type
-        const [prodType] = await connection.execute('SELECT product_type FROM products WHERE id = ?', [product_id]);
+        const [prodRows] = await connection.execute('SELECT product_type, product_name FROM products WHERE id = ?', [product_id]);
+        const prodTypeStr = prodRows[0]?.product_type || '';
+        const prodName = prodRows[0]?.product_name || `#${product_id}`;
+
         let disposalType = 'WIP_Crusher';
         if (action_taken === 'Disposed') {
-            disposalType = prodType[0]?.product_type === 'Work in Progress' ? 'WIP_Disposal' : 'Material_Disposal';
+            disposalType = prodTypeStr.toLowerCase().includes('finished') ? 'FG_Disposal' : (prodTypeStr.toLowerCase().includes('wip') || prodTypeStr.toLowerCase().includes('progress') ? 'WIP_Disposal' : 'Material_Disposal');
         } else if (action_taken === 'Sent_To_Crusher') {
-            disposalType = 'WIP_Crusher';
+            disposalType = prodTypeStr.toLowerCase().includes('finished') ? 'FG_Crusher' : 'WIP_Crusher';
         } else if (action_taken === 'Returned_To_Vendor') {
             disposalType = 'Material_Disposal';
+        } else if (action_taken === 'Rework' || action_taken === 'Released_OK') {
+            disposalType = 'WIP_Rework';
         }
 
-        // Type code for reference
         const typeCodeMap = {
             'Sent_To_Crusher': 'CRS',
             'Disposed': 'DIS',
@@ -252,19 +238,22 @@ exports.createFromProduction = async (req, res) => {
         const typeCode = typeCodeMap[action_taken] || 'DIS';
         const referenceNo = await generateDisposalReference(connection, typeCode);
 
+        const ngQty = Number(qty);
+        const ngUnitCost = await stockService.resolveProductUnitCost(connection, product_id, originWh);
+        const ngTotalValue = accountingService.round2(ngQty * ngUnitCost);
+
         const [result] = await connection.execute(`
             INSERT INTO ng_disposals 
-            (reference_no, disposal_type, source_type, source_id, work_order_id, product_id, qty, reason, action_taken, processed_by, processed_date, status, notes, created_at, updated_at)
-            VALUES (?, ?, 'Production', ?, ?, ?, ?, ?, ?, ?, CURDATE(), 'Pending', ?, NOW(), NOW())
+            (reference_no, disposal_type, source_type, source_id, source_warehouse_id, work_order_id, product_id, qty, ng_unit_cost, ng_total_value, reason, action_taken, processed_by, processed_date, status, notes, created_at, updated_at)
+            VALUES (?, ?, 'Production', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 'Pending', ?, NOW(), NOW())
         `, [
-            referenceNo, disposalType, production_output_id, resolvedWoId,
-            product_id, qty, reason || null, action_taken,
+            referenceNo, disposalType, production_output_id, originWh, resolvedWoId,
+            product_id, ngQty, ngUnitCost, ngTotalValue, reason || null, action_taken,
             req.user?.name || req.user?.username || 'System', notes || null
         ]);
 
         const disposalId = result.insertId;
 
-        // If action is Sent_To_Crusher, auto-create an internal transfer
         if (action_taken === 'Sent_To_Crusher') {
             const internalTransferCtrl = require('./internalTransferController');
             const transferRef = await internalTransferCtrl.generateTransferReference(connection, 'PRC');
@@ -272,11 +261,11 @@ exports.createFromProduction = async (req, res) => {
             const [transferResult] = await connection.execute(`
                 INSERT INTO internal_transfers 
                 (reference_no, transfer_type, from_warehouse_id, to_warehouse_id, source_document_id, source_reference, status, transferred_by, transfer_date, notes, created_at, updated_at)
-                VALUES (?, 'PROD_TO_CRUSHER_NG', 2, 5, ?, ?, 'In_Transit', ?, CURDATE(), ?, NOW(), NOW())
+                VALUES (?, 'PROD_TO_CRUSHER_NG', ?, 5, ?, ?, 'In_Transit', ?, CURDATE(), ?, NOW(), NOW())
             `, [
-                transferRef, disposalId, referenceNo,
+                transferRef, originWh, disposalId, referenceNo,
                 req.user?.name || req.user?.username || 'System',
-                `Transfer NG dari Produksi ke Crusher — ${reason || 'NG Product'}`
+                `Transfer NG dari Produksi ke Crusher — ${reason || prodName}`
             ]);
 
             const transferId = transferResult.insertId;
@@ -285,24 +274,30 @@ exports.createFromProduction = async (req, res) => {
                 INSERT INTO internal_transfer_details 
                 (transfer_id, product_id, qty_sent, unit, notes, created_at, updated_at)
                 VALUES (?, ?, ?, 'Pcs', ?, NOW(), NOW())
-            `, [transferId, product_id, qty, `NG dari WO: ${work_order_id || '-'}`]);
+            `, [transferId, product_id, ngQty, `NG dari WO: ${resolvedWoId || '-'}`]);
 
-            // Update disposal with crusher transfer link
             await connection.execute(
                 'UPDATE ng_disposals SET crusher_transfer_id = ?, status = "In_Progress" WHERE id = ?',
                 [transferId, disposalId]
             );
 
-            // Deduct stock from production warehouse (id=2)
-            await adjustWarehouseStockWithCondition(connection, product_id, 2, -qty, 'NG');
-        }
-
-        // If action is Disposed, deduct stock and mark completed
-        if (action_taken === 'Disposed') {
-            await adjustWarehouseStockWithCondition(connection, product_id, 2, -qty, 'NG');
+            // Move NG stock from origin warehouse into Crusher warehouse (id=5) under NG condition
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: 'NG' });
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: 5, qty: ngQty, condition: 'NG', hpp: ngUnitCost });
+        } else if (action_taken === 'Disposed') {
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: 'NG' });
+            const journalId = await stockService.postNgDisposalJournal(connection, {
+                disposalId,
+                referenceNo,
+                actionTaken: 'Disposed',
+                sourceProductType: prodTypeStr,
+                ngTotalValue,
+                description: `Disposal NG Produksi ${prodName} (${referenceNo})`,
+                userId: req.user?.id || 1
+            });
             await connection.execute(
-                'UPDATE ng_disposals SET status = "Completed" WHERE id = ?',
-                [disposalId]
+                'UPDATE ng_disposals SET status = "Completed", journal_id = ? WHERE id = ?',
+                [journalId, disposalId]
             );
         }
 
@@ -331,11 +326,11 @@ exports.createFromClaim = async (req, res) => {
             return res.status(400).json({ message: 'Harap isi semua field yang diperlukan.' });
         }
 
-        // Determine disposal type
         let disposalType;
         if (item_type === 'WIP' && action_taken === 'Sent_To_Crusher') disposalType = 'WIP_Crusher';
         else if (item_type === 'WIP' && action_taken === 'Disposed') disposalType = 'WIP_Disposal';
         else if (item_type === 'Component') disposalType = 'Component_Disposal';
+        else if (action_taken === 'Sent_To_Crusher') disposalType = 'FG_Crusher';
         else disposalType = 'Material_Disposal';
 
         const typeCodeMap = {
@@ -348,22 +343,29 @@ exports.createFromClaim = async (req, res) => {
         const typeCode = typeCodeMap[action_taken] || 'CLD';
         const referenceNo = await generateDisposalReference(connection, typeCode);
 
-        // Get WO link from claim if available
         const [claimRows] = await connection.execute('SELECT * FROM customer_claims WHERE id = ?', [customer_claim_id]);
+        const [prodRows] = await connection.execute('SELECT product_type, product_name FROM products WHERE id = ?', [product_id]);
+        const prodTypeStr = prodRows[0]?.product_type || item_type || '';
+        const prodName = prodRows[0]?.product_name || `#${product_id}`;
+
+        const ngQty = Number(qty);
+        const originWh = 3; // FG Quarantine/NG
+        const ngUnitCost = await stockService.resolveProductUnitCost(connection, product_id, originWh);
+        const ngTotalValue = accountingService.round2(ngQty * ngUnitCost);
+        const sourceCond = await resolveWarehouseNgAvailable(connection, product_id, originWh, 'Quarantine');
 
         const [result] = await connection.execute(`
             INSERT INTO ng_disposals 
-            (reference_no, disposal_type, source_type, source_id, work_order_id, product_id, qty, reason, action_taken, processed_by, processed_date, status, notes, created_at, updated_at)
-            VALUES (?, ?, 'Customer_Claim', ?, NULL, ?, ?, ?, ?, ?, CURDATE(), 'Pending', ?, NOW(), NOW())
+            (reference_no, disposal_type, source_type, source_id, source_warehouse_id, work_order_id, product_id, qty, ng_unit_cost, ng_total_value, reason, action_taken, processed_by, processed_date, status, notes, created_at, updated_at)
+            VALUES (?, ?, 'Customer_Claim', ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 'Pending', ?, NOW(), NOW())
         `, [
-            referenceNo, disposalType, customer_claim_id,
-            product_id, qty, reason || null, action_taken,
+            referenceNo, disposalType, customer_claim_id, originWh,
+            product_id, ngQty, ngUnitCost, ngTotalValue, reason || null, action_taken,
             req.user?.name || req.user?.username || 'System', notes || null
         ]);
 
         const disposalId = result.insertId;
 
-        // If action is Sent_To_Crusher, auto-create internal transfer
         if (action_taken === 'Sent_To_Crusher') {
             const internalTransferCtrl = require('./internalTransferController');
             const transferRef = await internalTransferCtrl.generateTransferReference(connection, 'CLC');
@@ -384,22 +386,29 @@ exports.createFromClaim = async (req, res) => {
                 INSERT INTO internal_transfer_details 
                 (transfer_id, product_id, qty_sent, unit, notes, created_at, updated_at)
                 VALUES (?, ?, ?, 'Pcs', ?, NOW(), NOW())
-            `, [transferId, product_id, qty, `NG dari Claim: ${claimRows[0]?.claim_code || '-'}`]);
+            `, [transferId, product_id, ngQty, `NG dari Claim: ${claimRows[0]?.claim_code || '-'}`]);
 
             await connection.execute(
                 'UPDATE ng_disposals SET crusher_transfer_id = ?, status = "In_Progress" WHERE id = ?',
                 [transferId, disposalId]
             );
 
-            // Deduct quarantine stock from FG warehouse (id=3)
-            await adjustWarehouseStockWithCondition(connection, product_id, 3, -qty, 'Quarantine');
-        }
-
-        if (action_taken === 'Disposed') {
-            await adjustWarehouseStockWithCondition(connection, product_id, 3, -qty, 'Quarantine');
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: sourceCond });
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: 5, qty: ngQty, condition: 'NG', hpp: ngUnitCost });
+        } else if (action_taken === 'Disposed') {
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: sourceCond });
+            const journalId = await stockService.postNgDisposalJournal(connection, {
+                disposalId,
+                referenceNo,
+                actionTaken: 'Disposed',
+                sourceProductType: prodTypeStr,
+                ngTotalValue,
+                description: `Disposal NG Customer Claim ${prodName} (${referenceNo})`,
+                userId: req.user?.id || 1
+            });
             await connection.execute(
-                'UPDATE ng_disposals SET status = "Completed" WHERE id = ?',
-                [disposalId]
+                'UPDATE ng_disposals SET status = "Completed", journal_id = ? WHERE id = ?',
+                [journalId, disposalId]
             );
         }
 
@@ -415,7 +424,166 @@ exports.createFromClaim = async (req, res) => {
 };
 
 // ============================================
-// POST /api/ng-disposals/:id/process — Proses NG (Crusher selesai / Disposal confirm)
+// POST /api/ng-disposals/from-warehouse — Lapor / Selesaikan NG dari Gudang / QC / Inventory
+// ============================================
+exports.createFromWarehouseNg = async (req, res) => {
+    const connection = await db.getConnection();
+    try {
+        await connection.beginTransaction();
+
+        const {
+            product_id,
+            source_warehouse_id = 2,
+            source_type = 'QC_Gate',
+            stock_condition = 'NG',
+            qty,
+            action_taken,
+            reason,
+            notes,
+            regrind_product_id,
+            qty_regrind_resin,
+            destination_warehouse_id,
+            deduct_from_ok_first = false
+        } = req.body;
+
+        const ngQty = Number(qty || 0);
+        if (!product_id || ngQty <= 0 || !action_taken) {
+            return res.status(400).json({ message: 'Produk, jumlah NG (> 0), dan tindakan penyelesaian wajib diisi.' });
+        }
+
+        const originWh = Number(source_warehouse_id || 2);
+        const [prodRows] = await connection.execute('SELECT product_type, product_name FROM products WHERE id = ?', [product_id]);
+        if (prodRows.length === 0) {
+            return res.status(404).json({ message: 'Produk tidak ditemukan.' });
+        }
+        const prodTypeStr = prodRows[0].product_type || '';
+        const prodName = prodRows[0].product_name;
+
+        // If user reports newly discovered NG from OK stock, move OK -> selected NG condition first
+        if (deduct_from_ok_first) {
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: 'OK' });
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: ngQty, condition: stock_condition });
+        }
+
+        const effectiveCond = await resolveWarehouseNgAvailable(connection, product_id, originWh, stock_condition);
+        const ngUnitCost = await stockService.resolveProductUnitCost(connection, product_id, originWh);
+        const ngTotalValue = accountingService.round2(ngQty * ngUnitCost);
+
+        const disposalType = action_taken === 'Sent_To_Crusher'
+            ? (prodTypeStr.toLowerCase().includes('finished') ? 'FG_Crusher' : 'WIP_Crusher')
+            : (action_taken === 'Disposed' ? 'Material_Disposal' : 'WIP_Rework');
+
+        const typeCodeMap = { Sent_To_Crusher: 'CRS', Disposed: 'DIS', Returned_To_Vendor: 'VCL', Rework: 'RWK', Released_OK: 'REL' };
+        const referenceNo = await generateDisposalReference(connection, typeCodeMap[action_taken] || 'NGW');
+
+        const [result] = await connection.execute(`
+            INSERT INTO ng_disposals
+            (reference_no, disposal_type, source_type, source_id, source_warehouse_id, work_order_id, product_id, qty, ng_unit_cost, ng_total_value, reason, action_taken, processed_by, processed_date, status, notes, created_at, updated_at)
+            VALUES (?, ?, ?, NULL, ?, NULL, ?, ?, ?, ?, ?, ?, ?, CURDATE(), 'Pending', ?, NOW(), NOW())
+        `, [
+            referenceNo, disposalType, source_type, originWh,
+            product_id, ngQty, ngUnitCost, ngTotalValue,
+            reason || 'Retur / Sortir NG Gudang & QC', action_taken,
+            req.user?.name || req.user?.username || 'System', notes || null
+        ]);
+
+        const disposalId = result.insertId;
+
+        if (action_taken === 'Sent_To_Crusher') {
+            if (regrind_product_id && Number(qty_regrind_resin || 0) > 0) {
+                // Immediate 1-step Crusher completion from Inventory
+                const regrindQty = Number(qty_regrind_resin);
+                const resolvedRegrindCost = await stockService.resolveProductUnitCost(connection, regrind_product_id, 1);
+                const regrindUnitCost = resolvedRegrindCost > 0
+                    ? resolvedRegrindCost
+                    : accountingService.round2(ngTotalValue / regrindQty);
+                const regrindTotalValue = accountingService.round2(regrindQty * regrindUnitCost);
+                const yieldLoss = accountingService.round2(Math.max(0, ngTotalValue - regrindTotalValue));
+
+                await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: effectiveCond });
+                await stockService.adjustWarehouseStock(connection, { productId: regrind_product_id, warehouseId: 1, qty: regrindQty, condition: 'OK', hpp: regrindUnitCost });
+
+                const journalId = await stockService.postNgDisposalJournal(connection, {
+                    disposalId,
+                    referenceNo,
+                    actionTaken: 'Sent_To_Crusher',
+                    sourceProductType: prodTypeStr,
+                    ngTotalValue,
+                    regrindTotalValue,
+                    description: `Crusher ${prodName} (${ngQty}) -> Material Regrind (${regrindQty})`,
+                    userId: req.user?.id || 1
+                });
+
+                await connection.execute(`
+                    INSERT INTO crusher_logs
+                    (production_output_id, component_product_id, qty_ng_component, ng_unit_cost, ng_total_value, action, qty_regrind_resin, regrind_unit_cost, regrind_total_value, yield_loss_value, journal_id, work_order_id, disposal_id, source_type, regrind_product_id, created_at, updated_at)
+                    VALUES (NULL, ?, ?, ?, ?, 'Crushed and Returned to Matkom', ?, ?, ?, ?, ?, NULL, ?, ?, ?, NOW(), NOW())
+                `, [
+                    product_id, ngQty, ngUnitCost, ngTotalValue,
+                    regrindQty, regrindUnitCost, regrindTotalValue, yieldLoss, journalId,
+                    disposalId, source_type, regrind_product_id
+                ]);
+
+                await connection.execute(
+                    `UPDATE ng_disposals
+                     SET regrind_product_id = ?, qty_regrind_resin = ?, regrind_unit_cost = ?, regrind_total_value = ?, crusher_yield_loss_value = ?, journal_id = ?, status = 'Completed', updated_at = NOW()
+                     WHERE id = ?`,
+                    [regrind_product_id, regrindQty, regrindUnitCost, regrindTotalValue, yieldLoss, journalId, disposalId]
+                );
+            } else {
+                // Move NG into Crusher warehouse (id=5) and mark In_Progress waiting for crusher yield entry
+                await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: effectiveCond });
+                await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: 5, qty: ngQty, condition: 'NG', hpp: ngUnitCost });
+                await connection.execute('UPDATE ng_disposals SET status = "In_Progress", updated_at = NOW() WHERE id = ?', [disposalId]);
+            }
+        } else if (action_taken === 'Disposed') {
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: effectiveCond });
+            const journalId = await stockService.postNgDisposalJournal(connection, {
+                disposalId,
+                referenceNo,
+                actionTaken: 'Disposed',
+                sourceProductType: prodTypeStr,
+                ngTotalValue,
+                description: `Disposal Barang NG ${prodName} (${referenceNo})`,
+                userId: req.user?.id || 1
+            });
+            await connection.execute('UPDATE ng_disposals SET status = "Completed", journal_id = ?, updated_at = NOW() WHERE id = ?', [journalId, disposalId]);
+        } else if (action_taken === 'Rework' || action_taken === 'Released_OK') {
+            const destWh = Number(destination_warehouse_id || originWh || 2);
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: effectiveCond });
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: destWh, qty: ngQty, condition: 'OK', hpp: ngUnitCost });
+            await connection.execute('UPDATE ng_disposals SET status = "Completed", updated_at = NOW() WHERE id = ?', [disposalId]);
+        } else if (action_taken === 'Returned_To_Vendor') {
+            await stockService.adjustWarehouseStock(connection, { productId: product_id, warehouseId: originWh, qty: -ngQty, condition: effectiveCond });
+            const journalId = req.body.post_ap_journal ? await stockService.postNgDisposalJournal(connection, {
+                disposalId,
+                referenceNo,
+                actionTaken: 'Returned_To_Vendor',
+                sourceProductType: prodTypeStr,
+                ngTotalValue,
+                description: `Klaim / Retur Komponen Reject ke Supplier ${prodName} (${referenceNo})`,
+                userId: req.user?.id || 1
+            }) : null;
+            await connection.execute('UPDATE ng_disposals SET status = "Completed", journal_id = ?, updated_at = NOW() WHERE id = ?', [journalId, disposalId]);
+        }
+
+        await connection.commit();
+        return res.status(201).json({
+            success: true,
+            message: `Pengolahan NG (${referenceNo}) berhasil dicatat dan stok telah tersinkronisasi.`,
+            data: { id: disposalId, reference_no: referenceNo }
+        });
+    } catch (err) {
+        await connection.rollback();
+        console.error('createFromWarehouseNg error:', err);
+        return res.status(500).json({ message: err.message });
+    } finally {
+        connection.release();
+    }
+};
+
+// ============================================
+// POST /api/ng-disposals/:id/process — Proses NG (Crusher selesai / Rework / Rilis OK / Disposal)
 // ============================================
 exports.processDisposal = async (req, res) => {
     const connection = await db.getConnection();
@@ -423,7 +591,14 @@ exports.processDisposal = async (req, res) => {
         await connection.beginTransaction();
 
         const { id } = req.params;
-        const { regrind_product_id, qty_regrind_resin, notes } = req.body;
+        const {
+            action_taken: overrideAction,
+            regrind_product_id,
+            qty_regrind_resin,
+            regrind_unit_cost: suppliedRegrindCost,
+            destination_warehouse_id,
+            notes
+        } = req.body;
 
         const [rows] = await connection.execute('SELECT * FROM ng_disposals WHERE id = ?', [id]);
         if (rows.length === 0) {
@@ -435,30 +610,50 @@ exports.processDisposal = async (req, res) => {
             return res.status(400).json({ message: 'Disposal ini sudah selesai diproses.' });
         }
 
-        // If it was sent to crusher, now the crusher result comes back
-        if (disposal.action_taken === 'Sent_To_Crusher' && regrind_product_id) {
-            // Create crusher log
-            await connection.execute(`
-                INSERT INTO crusher_logs 
-                (production_output_id, component_product_id, qty_ng_component, action, qty_regrind_resin, work_order_id, disposal_id, source_type, regrind_product_id, created_at, updated_at)
-                VALUES (?, ?, ?, 'Crushed and Returned to Matkom', ?, ?, ?, ?, ?, NOW(), NOW())
-            `, [
-                disposal.source_type === 'Production' ? disposal.source_id : null,
-                disposal.product_id,
-                disposal.qty,
-                qty_regrind_resin || 0,
-                disposal.work_order_id || null,
-                disposal.id,
-                disposal.source_type === 'Production' ? 'Production_NG' : 'Customer_Claim',
-                regrind_product_id
-            ]);
+        const effectiveAction = overrideAction || disposal.action_taken;
+        const ngQty = Number(disposal.qty || 0);
+        const originWh = Number(disposal.source_warehouse_id || (disposal.source_type === 'Customer_Claim' ? 3 : 2));
 
-            // Add regrind resin to MATKOM stock (warehouse_id=1)
-            if (qty_regrind_resin && qty_regrind_resin > 0) {
-                await adjustWarehouseStockWithCondition(connection, regrind_product_id, 1, qty_regrind_resin, 'OK');
+        const [prodRows] = await connection.execute('SELECT product_type, product_name FROM products WHERE id = ?', [disposal.product_id]);
+        const prodTypeStr = prodRows[0]?.product_type || '';
+        const prodName = prodRows[0]?.product_name || `#${disposal.product_id}`;
+
+        const ngUnitCost = Number(disposal.ng_unit_cost || 0) > 0
+            ? Number(disposal.ng_unit_cost)
+            : await stockService.resolveProductUnitCost(connection, disposal.product_id, originWh);
+        const ngTotalValue = Number(disposal.ng_total_value || 0) > 0
+            ? Number(disposal.ng_total_value)
+            : accountingService.round2(ngQty * ngUnitCost);
+
+        // Determine where the NG stock currently sits before completion (Crusher WH 5 vs Origin WH)
+        const [crusherNgRows] = await connection.execute(
+            "SELECT COALESCE(SUM(qty_stock), 0) as qty FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = 5 AND COALESCE(stock_condition, 'OK') = 'NG'",
+            [disposal.product_id]
+        );
+        const hasCrusherStock = Number(crusherNgRows[0]?.qty || 0) >= ngQty && ngQty > 0;
+        const deductWh = hasCrusherStock ? 5 : originWh;
+        const deductCond = hasCrusherStock ? 'NG' : await resolveWarehouseNgAvailable(connection, disposal.product_id, originWh, 'NG');
+
+        if (effectiveAction === 'Sent_To_Crusher') {
+            if (!regrind_product_id || Number(qty_regrind_resin || 0) <= 0) {
+                return res.status(400).json({ message: 'Pilih Material Hasil Crusher dan isi Qty Hasil Crusher (> 0).' });
             }
 
-            // Deduct from crusher warehouse (id=5) if transfer was received there
+            const regrindQty = Number(qty_regrind_resin);
+            const fallbackRegrindCost = await stockService.resolveProductUnitCost(connection, regrind_product_id, 1);
+            const regrindUnitCost = Number(suppliedRegrindCost || 0) > 0
+                ? Number(suppliedRegrindCost)
+                : (fallbackRegrindCost > 0 ? fallbackRegrindCost : accountingService.round2(ngTotalValue / regrindQty));
+            const regrindTotalValue = accountingService.round2(regrindQty * regrindUnitCost);
+            const yieldLoss = accountingService.round2(Math.max(0, ngTotalValue - regrindTotalValue));
+
+            // Deduct NG from Crusher WH (or origin warehouse)
+            await stockService.adjustWarehouseStock(connection, { productId: disposal.product_id, warehouseId: deductWh, qty: -ngQty, condition: deductCond });
+
+            // Add Crusher Regrind Material to MATKOM (warehouse_id=1) as Actual OK stock
+            await stockService.adjustWarehouseStock(connection, { productId: regrind_product_id, warehouseId: 1, qty: regrindQty, condition: 'OK', hpp: regrindUnitCost });
+
+            // Mark linked internal transfer as Received
             if (disposal.crusher_transfer_id) {
                 await connection.execute(
                     'UPDATE internal_transfers SET status = "Received", received_by = ?, received_date = CURDATE(), updated_at = NOW() WHERE id = ?',
@@ -466,21 +661,127 @@ exports.processDisposal = async (req, res) => {
                 );
             }
 
-            // Update disposal
+            // Post GL Accounting Journal
+            const journalId = await stockService.postNgDisposalJournal(connection, {
+                disposalId: disposal.id,
+                referenceNo: disposal.reference_no,
+                actionTaken: 'Sent_To_Crusher',
+                sourceProductType: prodTypeStr,
+                ngTotalValue,
+                regrindTotalValue,
+                description: `Crusher ${prodName} (${ngQty}) -> Material Crusher (${regrindQty})`,
+                userId: req.user?.id || 1
+            });
+
+            await connection.execute(`
+                INSERT INTO crusher_logs 
+                (production_output_id, component_product_id, qty_ng_component, ng_unit_cost, ng_total_value, action, qty_regrind_resin, regrind_unit_cost, regrind_total_value, yield_loss_value, journal_id, work_order_id, disposal_id, source_type, regrind_product_id, created_at, updated_at)
+                VALUES (?, ?, ?, ?, ?, 'Crushed and Returned to Matkom', ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())
+            `, [
+                (disposal.source_type === 'Production' || disposal.source_type === 'QC_Gate') ? disposal.source_id : null,
+                disposal.product_id,
+                ngQty,
+                ngUnitCost,
+                ngTotalValue,
+                regrindQty,
+                regrindUnitCost,
+                regrindTotalValue,
+                yieldLoss,
+                journalId,
+                disposal.work_order_id || null,
+                disposal.id,
+                disposal.source_type === 'Production' ? 'Production_NG' : (disposal.source_type === 'Customer_Claim' ? 'Customer_Claim' : 'QC_Gate'),
+                regrind_product_id
+            ]);
+
             await connection.execute(
-                'UPDATE ng_disposals SET regrind_product_id = ?, status = "Completed", notes = CONCAT(COALESCE(notes, ""), ?, ""), updated_at = NOW() WHERE id = ?',
-                [regrind_product_id, notes ? `\n${notes}` : '', disposal.id]
+                `UPDATE ng_disposals
+                 SET action_taken = 'Sent_To_Crusher', regrind_product_id = ?, qty_regrind_resin = ?, ng_unit_cost = ?, ng_total_value = ?,
+                     regrind_unit_cost = ?, regrind_total_value = ?, crusher_yield_loss_value = ?, journal_id = ?,
+                     status = "Completed", notes = CONCAT(COALESCE(notes, ""), ?), updated_at = NOW()
+                 WHERE id = ?`,
+                [
+                    regrind_product_id, regrindQty, ngUnitCost, ngTotalValue,
+                    regrindUnitCost, regrindTotalValue, yieldLoss, journalId,
+                    notes ? `\n${notes}` : '', disposal.id
+                ]
             );
-        } else {
-            // Just mark as completed (for disposal / vendor claim etc)
+
+            // Propagate Crusher completion note back to linked manufacturing output
+            if (disposal.source_id && (disposal.source_type === 'Production' || disposal.source_type === 'QC_Gate')) {
+                await connection.execute(
+                    `UPDATE production_outputs
+                     SET notes = CONCAT(COALESCE(notes, ''), ?), updated_at = NOW()
+                     WHERE id = ?`,
+                    [`\n[${disposal.reference_no}] Selesai di Crusher (+${regrindQty} Material Regrind)`, disposal.source_id]
+                );
+            }
+        } else if (effectiveAction === 'Rework' || effectiveAction === 'Released_OK') {
+            const destWh = Number(destination_warehouse_id || (disposal.source_type === 'Customer_Claim' ? 3 : 2));
+            await stockService.adjustWarehouseStock(connection, { productId: disposal.product_id, warehouseId: deductWh, qty: -ngQty, condition: deductCond });
+            await stockService.adjustWarehouseStock(connection, { productId: disposal.product_id, warehouseId: destWh, qty: ngQty, condition: 'OK', hpp: ngUnitCost });
+
             await connection.execute(
-                'UPDATE ng_disposals SET status = "Completed", notes = CONCAT(COALESCE(notes, ""), ?, ""), updated_at = NOW() WHERE id = ?',
-                [notes ? `\n${notes}` : '', disposal.id]
+                `UPDATE ng_disposals
+                 SET action_taken = ?, ng_unit_cost = ?, ng_total_value = ?, status = "Completed",
+                     notes = CONCAT(COALESCE(notes, ""), ?), updated_at = NOW()
+                 WHERE id = ?`,
+                [effectiveAction, ngUnitCost, ngTotalValue, notes ? `\n${notes}` : '', disposal.id]
+            );
+
+            // Propagate Rework / Released OK back to linked manufacturing output or customer claim if applicable
+            if (disposal.source_id && (disposal.source_type === 'Production' || disposal.source_type === 'QC_Gate')) {
+                await connection.execute(
+                    `UPDATE production_outputs
+                     SET status = CASE WHEN status IN ('PENDING_REPAIR', 'Rejected') THEN 'SFG_PENDING_QC' ELSE status END,
+                         qty_ok = CASE WHEN status IN ('PENDING_REPAIR', 'Rejected') THEN qty_ok + ? ELSE qty_ok END,
+                         qty_ng = CASE WHEN status IN ('PENDING_REPAIR', 'Rejected') THEN GREATEST(0, qty_ng - ?) ELSE qty_ng END,
+                         notes = CONCAT(COALESCE(notes, ''), ?),
+                         updated_at = NOW()
+                     WHERE id = ?`,
+                    [ngQty, ngQty, `\n[${disposal.reference_no}] Selesai ${effectiveAction} (${ngQty} OK)`, disposal.source_id]
+                );
+            } else if (disposal.source_id && disposal.source_type === 'Customer_Claim') {
+                await connection.execute(
+                    `UPDATE customer_claims SET status = 'RESOLVED', investigation_status = 'Completed', updated_at = NOW() WHERE id = ?`,
+                    [disposal.source_id]
+                );
+            }
+        } else {
+            // Disposed or Returned_To_Vendor
+            await stockService.adjustWarehouseStock(connection, { productId: disposal.product_id, warehouseId: deductWh, qty: -ngQty, condition: deductCond });
+
+            let journalId = disposal.journal_id || null;
+            if ((effectiveAction === 'Disposed' || (effectiveAction === 'Returned_To_Vendor' && req.body.post_ap_journal !== false)) && !journalId) {
+                journalId = await stockService.postNgDisposalJournal(connection, {
+                    disposalId: disposal.id,
+                    referenceNo: disposal.reference_no,
+                    actionTaken: effectiveAction,
+                    sourceProductType: prodTypeStr,
+                    ngTotalValue,
+                    description: `${effectiveAction === 'Returned_To_Vendor' ? 'Klaim / Retur Vendor' : 'Disposal Barang NG'} ${prodName} (${disposal.reference_no})`,
+                    userId: req.user?.id || 1
+                });
+            }
+
+            if (effectiveAction === 'Returned_To_Vendor') {
+                await connection.execute(
+                    `UPDATE vendor_claims SET status = 'RETURNED_TO_VENDOR', updated_at = NOW() WHERE product_id = ? AND status = 'QUARANTINED'`,
+                    [disposal.product_id]
+                );
+            }
+
+            await connection.execute(
+                `UPDATE ng_disposals
+                 SET action_taken = ?, ng_unit_cost = ?, ng_total_value = ?, journal_id = ?,
+                     status = "Completed", notes = CONCAT(COALESCE(notes, ""), ?), updated_at = NOW()
+                 WHERE id = ?`,
+                [effectiveAction, ngUnitCost, ngTotalValue, journalId, notes ? `\n${notes}` : '', disposal.id]
             );
         }
 
         await connection.commit();
-        return res.json({ success: true, message: 'Proses NG disposal berhasil diselesaikan.' });
+        return res.json({ success: true, message: 'Proses NG disposal berhasil diselesaikan dan stok + jurnal diperbarui.' });
     } catch (err) {
         await connection.rollback();
         console.error('processDisposal error:', err);
@@ -498,6 +799,7 @@ exports.getPendingCrusher = async (req, res) => {
         const [rows] = await db.query(`
             SELECT d.*, 
                    p.product_name, p.product_code, p.product_unit, p.product_type,
+                   COALESCE(NULLIF(d.ng_unit_cost, 0), NULLIF(p.purchase_price, 0), p.product_price, 0) as effective_ng_unit_cost,
                    wo.reference as wo_reference,
                    t.reference_no as transfer_reference, t.status as transfer_status
             FROM ng_disposals d
@@ -516,25 +818,31 @@ exports.getPendingCrusher = async (req, res) => {
 };
 
 // ============================================
-// GET /api/ng-disposals/summary — Summary statistics
+// GET /api/ng-disposals/summary — Summary statistics including Valuation
 // ============================================
 exports.getSummary = async (req, res) => {
     try {
         const [stats] = await db.query(`
             SELECT 
                 COUNT(*) as total,
-                SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) as pending,
-                SUM(CASE WHEN status = 'In_Progress' THEN 1 ELSE 0 END) as in_progress,
-                SUM(CASE WHEN status = 'Completed' THEN 1 ELSE 0 END) as completed,
-                SUM(CASE WHEN action_taken = 'Sent_To_Crusher' THEN 1 ELSE 0 END) as crusher_count,
-                SUM(CASE WHEN action_taken = 'Disposed' THEN 1 ELSE 0 END) as disposed_count,
-                SUM(CASE WHEN action_taken = 'Returned_To_Vendor' THEN 1 ELSE 0 END) as vendor_claim_count,
-                SUM(CASE WHEN source_type = 'Production' THEN 1 ELSE 0 END) as from_production,
-                SUM(CASE WHEN source_type = 'Customer_Claim' THEN 1 ELSE 0 END) as from_claim
-            FROM ng_disposals
+                SUM(CASE WHEN d.status = 'Pending' THEN 1 ELSE 0 END) as pending,
+                SUM(CASE WHEN d.status = 'In_Progress' THEN 1 ELSE 0 END) as in_progress,
+                SUM(CASE WHEN d.status = 'Completed' THEN 1 ELSE 0 END) as completed,
+                SUM(CASE WHEN d.action_taken = 'Sent_To_Crusher' THEN 1 ELSE 0 END) as crusher_count,
+                SUM(CASE WHEN d.action_taken = 'Disposed' THEN 1 ELSE 0 END) as disposed_count,
+                SUM(CASE WHEN d.action_taken = 'Returned_To_Vendor' THEN 1 ELSE 0 END) as vendor_claim_count,
+                SUM(CASE WHEN d.source_type = 'Production' THEN 1 ELSE 0 END) as from_production,
+                SUM(CASE WHEN d.source_type = 'Customer_Claim' THEN 1 ELSE 0 END) as from_claim,
+                COALESCE(SUM(d.qty), 0) as total_ng_qty,
+                COALESCE(SUM(CASE WHEN COALESCE(d.ng_total_value, 0) > 0 THEN d.ng_total_value ELSE d.qty * COALESCE(NULLIF(p.purchase_price, 0), p.product_price, 0) END), 0) as total_ng_value,
+                COALESCE(SUM(d.qty_regrind_resin), 0) as total_regrind_qty,
+                COALESCE(SUM(d.regrind_total_value), 0) as total_regrind_value,
+                COALESCE(SUM(d.crusher_yield_loss_value), 0) as total_yield_loss_value
+            FROM ng_disposals d
+            LEFT JOIN products p ON d.product_id = p.id
         `);
 
-        return res.json({ success: true, data: stats[0] });
+        return res.json({ success: true, data: serialize(stats[0]) });
     } catch (err) {
         console.error('getSummary error:', err);
         return res.status(500).json({ message: err.message });
@@ -542,15 +850,21 @@ exports.getSummary = async (req, res) => {
 };
 
 // ============================================
-// GET /api/ng-disposals/regrind-products — List available regrind products
+// GET /api/ng-disposals/regrind-products — List available regrind / crusher target materials
 // ============================================
 exports.getRegrindProducts = async (req, res) => {
     try {
         const [rows] = await db.query(`
-            SELECT id, product_name, product_code, product_unit, product_type
-            FROM products 
-            WHERE product_type = 'Crusher'
-            ORDER BY product_name ASC
+            SELECT p.id, p.product_name, p.product_code, p.product_unit, p.product_type,
+                   COALESCE(pu.buy_price, NULLIF(p.purchase_price, 0), p.product_price, 0) as unit_cost
+            FROM products p
+            LEFT JOIN product_units pu ON p.id = pu.product_id AND pu.level = 1
+            WHERE p.product_type = 'Crusher'
+               OR p.product_type = 'Raw Material'
+               OR p.category_id = 18
+               OR p.product_name LIKE '%Regrind%'
+               OR p.product_name LIKE '%Crusher%'
+            ORDER BY (p.product_type = 'Crusher') DESC, p.product_name ASC
         `);
 
         return res.json({ success: true, data: serialize(rows) });
@@ -600,19 +914,19 @@ exports.getAvailableProductionNg = async (req, res) => {
 };
 
 // ============================================
-// GET /api/ng-disposals/crusher-logs — List crusher logs
+// GET /api/ng-disposals/crusher-logs — List crusher logs with valuation
 // ============================================
 exports.getCrusherLogs = async (req, res) => {
     try {
         const [rows] = await db.query(`
             SELECT cl.*,
-                   p.product_name as original_product_name, p.product_code as original_product_code,
-                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code,
+                   p.product_name as original_product_name, p.product_code as original_product_code, p.product_unit as original_product_unit, p.product_type as original_product_type,
+                   rp.product_name as regrind_product_name, rp.product_code as regrind_product_code, rp.product_unit as regrind_product_unit,
                    wo.reference as wo_reference,
-                   d.reference_no as disposal_reference
+                   d.reference_no as disposal_reference, d.status as disposal_status
             FROM crusher_logs cl
             LEFT JOIN products p ON cl.component_product_id = p.id
-            LEFT JOIN products rp ON cl.regrind_product_id = rp.id
+            LEFT JOIN products rp ON COALESCE(cl.regrind_product_id, cl.component_product_id) = rp.id
             LEFT JOIN work_orders wo ON cl.work_order_id = wo.id
             LEFT JOIN ng_disposals d ON cl.disposal_id = d.id
             ORDER BY cl.id DESC
@@ -624,4 +938,3 @@ exports.getCrusherLogs = async (req, res) => {
         return res.status(500).json({ message: err.message });
     }
 };
-

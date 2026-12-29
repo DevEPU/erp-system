@@ -13,5 +13,8 @@ router.get('/supplier-procurement-stats', auth, homeController.supplierProcureme
 router.get('/inventory-stats', auth, homeController.inventoryStats);
 router.get('/sales-stats', auth, homeController.salesStats);
 router.get('/manufacturing-stats', auth, homeController.manufacturingStats);
+router.get('/kas-bank-stats', auth, homeController.kasBankStats);
+router.get('/gl-stats', auth, homeController.glStats);
+router.get('/executive-overview', auth, homeController.executiveOverview);
 
 module.exports = router;

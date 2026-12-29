@@ -39,9 +39,24 @@ interface ProductionOutput {
   wo_reference: string;
   product_name: string;
   product_code: string;
+  wip_product_id?: number | null;
+  sfg_product_id?: number | null;
+  default_product_id?: number | null;
+  wip_product_name?: string | null;
+  wip_product_code?: string | null;
+  sfg_product_name?: string | null;
+  sfg_product_code?: string | null;
+  ng_disposal_ref?: string | null;
+  ng_disposal_status?: string | null;
+  regrind_product_name?: string | null;
+  qty_regrind_resin?: number | null;
   qty_ok: number;
   qty_ng: number;
-  status: "WIP" | "SFG_PENDING_QC" | "Verified_QC" | "PENDING_REPAIR" | "Rejected" | "Received_FG" | string;
+  qty_received?: number | null;
+  qc_transfer_id?: number | null;
+  qc_transfer_ref?: string | null;
+  qc_transfer_status?: string | null;
+  status: "WIP" | "WIP_RECEIVED_QC" | "SFG_PENDING_QC" | "Verified_QC" | "PENDING_REPAIR" | "Rejected" | "Received_FG" | string;
   created_at: string;
   ng_type?: string | null;
   notes?: string | null;
@@ -51,8 +66,8 @@ function QcGateMasterContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
 
-  // Tab state
-  const [activeTab, setActiveTab] = useState<QcTabKey>("realisasi");
+  // Tab state (Step 1: Penerimaan Produksi IN → Step 2: Check Sheet Mutu WIP→SFG QC → Step 3: Kirim FG)
+  const [activeTab, setActiveTab] = useState<QcTabKey>("alur10");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
 
@@ -72,6 +87,13 @@ function QcGateMasterContent() {
   const [qtyNg, setQtyNg] = useState<number>(0);
   const [ngType, setNgType] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
+  const [sfgProductId, setSfgProductId] = useState<string>("");
+  const [qcNgAction, setQcNgAction] = useState<"Sent_To_Crusher" | "Rework" | "Disposed">("Sent_To_Crusher");
+  const [qcAutoCrush, setQcAutoCrush] = useState<boolean>(false);
+  const [qcRegrindProductId, setQcRegrindProductId] = useState<string>("");
+  const [qcQtyRegrindResin, setQcQtyRegrindResin] = useState<string>("");
+  const [sfgProducts, setSfgProducts] = useState<any[]>([]);
+  const [regrindMaterials, setRegrindMaterials] = useState<any[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
 
   // Tab 2: Alur 10 (PROD_TO_QC)
@@ -193,12 +215,17 @@ function QcGateMasterContent() {
   };
 
   // --- Handlers Tab 1: Realisasi Output ---
-  const handleOpenCheck = (output: ProductionOutput) => {
+  const handleOpenCheck = async (output: ProductionOutput) => {
     setSelectedOutput(output);
-    setQtyOk(output.qty_ok || 0);
-    setQtyNg(output.qty_ng || 0);
+    setQtyOk(Number(output.qty_ok || 0));
+    setQtyNg(0);
     setNgType(output.ng_type || "");
     setNotes(output.notes || "");
+    setSfgProductId(String(output.sfg_product_id || output.wip_product_id || output.default_product_id || ""));
+    setQcNgAction("Sent_To_Crusher");
+    setQcAutoCrush(false);
+    setQcRegrindProductId("");
+    setQcQtyRegrindResin("");
     setChecklist({
       appearance: false,
       dimension: false,
@@ -206,45 +233,62 @@ function QcGateMasterContent() {
       flashFree: false,
       bubbleFree: false
     });
-    setQcStatus(output.qty_ng > 0 ? "NG_REPAIRABLE" : "Verified_QC");
+    setQcStatus("Verified_QC");
     setIsCheckModalOpen(true);
+
+    if (sfgProducts.length === 0 || regrindMaterials.length === 0) {
+      const [prodRes, regRes] = await Promise.all([
+        api.express.get("/products", { page: 1, limit: 250, parent_only: "true" }).catch(() => null),
+        api.express.get("/ng-disposals/regrind-products").catch(() => null),
+      ]);
+      if (prodRes?.data?.data) setSfgProducts(prodRes.data.data);
+      if (regRes?.data?.data) setRegrindMaterials(regRes.data.data);
+    }
   };
 
   const handleQcSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedOutput) return;
 
-    if (qcStatus === "Verified_QC" && !Object.values(checklist).every((v) => v === true)) {
-      alert("Untuk status QC OK (Verified), semua kriteria pemeriksaan Check Sheet harus dicentang!");
+    if (Number(qtyOk) > 0 && !Object.values(checklist).every((v) => v === true)) {
+      alert("Untuk meloloskan Qty OK (WIP → SFG/FG), semua kriteria pemeriksaan Check Sheet harus dicentang!");
       return;
     }
-    if (qtyNg > 0 && qcStatus === "Verified_QC") {
-      alert("Tidak dapat meloloskan QC jika kuantitas NG lebih besar dari 0!");
-      return;
-    }
-    if (qtyNg > 0 && !ngType) {
+    if (Number(qtyNg) > 0 && !ngType) {
       alert("Silakan pilih Tipe Cacat (NG) terlebih dahulu!");
       return;
     }
 
+    const computedStatus =
+      Number(qtyOk) > 0
+        ? "Verified_QC"
+        : qcNgAction === "Rework"
+        ? "NG_REPAIRABLE"
+        : "NG_SCRAP";
+
     setIsSubmitting(true);
     try {
       const res = await api.express.post(`/manufacturing/production-outputs/${selectedOutput.id}/qc-verify`, {
-        status: qcStatus,
+        status: computedStatus,
         qty_ok: Number(qtyOk),
-        qty_ng: Number(qtyNg),
+        qc_ng_qty: Number(qtyNg),
         ng_type: Number(qtyNg) > 0 ? ngType : null,
-        notes: Number(qtyNg) > 0 ? notes : null
+        notes: notes || null,
+        sfg_product_id: sfgProductId ? Number(sfgProductId) : null,
+        ng_action: qcNgAction,
+        auto_crush: qcAutoCrush && qcNgAction === "Sent_To_Crusher",
+        regrind_product_id: qcAutoCrush && qcRegrindProductId ? Number(qcRegrindProductId) : null,
+        qty_regrind_resin: qcAutoCrush && qcQtyRegrindResin ? Number(qcQtyRegrindResin) : 0
       });
 
       if (res && res.data && res.data.success) {
-        alert("Pemeriksaan QC berhasil disimpan.");
+        alert(res.data.message || "Pemeriksaan QC Gate berhasil disimpan.");
         setIsCheckModalOpen(false);
         setSelectedOutput(null);
         fetchTabData();
       }
     } catch (err: any) {
-      alert("Pemeriksaan QC gagal: " + err.message);
+      alert("Pemeriksaan QC gagal: " + (err.response?.data?.message || err.message));
     } finally {
       setIsSubmitting(false);
     }
@@ -278,6 +322,8 @@ function QcGateMasterContent() {
     try {
       const itemsPayload = Object.entries(inItemQuantities).map(([itemId, qtys]) => ({
         id: Number(itemId),
+        qty_received: qtys.ok,
+        qty_rejected: qtys.ng,
         qty_ok: qtys.ok,
         qty_ng: qtys.ng
       }));
@@ -340,7 +386,7 @@ function QcGateMasterContent() {
   // Filtered outputs for tab 1
   const filteredOutputs = outputs.filter(
     (o) =>
-      Number(o.qty_ok) > 0 &&
+      (Number(o.qty_ok) > 0 || Number(o.qty_ng) > 0) &&
       (o.pro_code?.toLowerCase().includes(search.toLowerCase()) ||
         o.product_name?.toLowerCase().includes(search.toLowerCase()) ||
         o.product_code?.toLowerCase().includes(search.toLowerCase()) ||
@@ -399,20 +445,8 @@ function QcGateMasterContent() {
         </div>
       </div>
 
-      {/* Navigation Tabs */}
+      {/* Navigation Tabs (Berurutan: 1. Terima Produksi IN → 2. Check Sheet Mutu → 3. Serah Terima FG) */}
       <div className="flex items-center gap-2 overflow-x-auto pb-2 border-b border-gray-200/80">
-        <button
-          onClick={() => setActiveTab("realisasi")}
-          className={`flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-wider whitespace-nowrap transition-all ${
-            activeTab === "realisasi"
-              ? "bg-emerald-600 text-white shadow-md shadow-emerald-200"
-              : "bg-white text-gray-500 hover:text-gray-900 hover:bg-gray-100 border border-gray-100"
-          }`}
-        >
-          <ShieldCheck size={16} />
-          <span>Output Realisasi (Check Sheet)</span>
-        </button>
-
         <button
           onClick={() => setActiveTab("alur10")}
           className={`flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-wider whitespace-nowrap transition-all ${
@@ -422,7 +456,19 @@ function QcGateMasterContent() {
           }`}
         >
           <FileCheck2 size={16} />
-          <span>Penerimaan Produksi (IN)</span>
+          <span>1. Penerimaan Produksi (IN)</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("realisasi")}
+          className={`flex items-center gap-2 px-5 py-3 rounded-2xl text-xs font-black uppercase tracking-wider whitespace-nowrap transition-all ${
+            activeTab === "realisasi"
+              ? "bg-emerald-600 text-white shadow-md shadow-emerald-200"
+              : "bg-white text-gray-500 hover:text-gray-900 hover:bg-gray-100 border border-gray-100"
+          }`}
+        >
+          <ShieldCheck size={16} />
+          <span>2. Output Realisasi (Check Sheet)</span>
         </button>
 
         <button
@@ -434,7 +480,7 @@ function QcGateMasterContent() {
           }`}
         >
           <PackageCheck size={16} />
-          <span>Serah Terima ke FG (OUT)</span>
+          <span>3. Serah Terima ke FG (OUT)</span>
         </button>
 
         <button
@@ -526,18 +572,41 @@ function QcGateMasterContent() {
                         <td className="px-6 py-4">
                           <div className="font-black text-gray-900">{o.product_name}</div>
                           <div className="text-[10px] text-gray-400 font-bold">{o.product_code}</div>
+                          {o.wip_product_code && o.sfg_product_code && o.wip_product_code !== o.sfg_product_code && (
+                            <span className="inline-flex mt-1 px-2 py-0.5 rounded bg-indigo-50 text-indigo-700 border border-indigo-200 text-[9px] font-black">
+                              WIP {o.wip_product_code} → SFG {o.sfg_product_code}
+                            </span>
+                          )}
                         </td>
                         <td className="px-6 py-4 text-center font-black text-emerald-600 text-sm">
                           {Number(o.qty_ok).toLocaleString()}
                         </td>
-                        <td className="px-6 py-4 text-center font-black text-red-500 text-sm">
-                          {Number(o.qty_ng).toLocaleString()}
+                        <td className="px-6 py-4 text-center">
+                          <div className="font-black text-red-500 text-sm">{Number(o.qty_ng).toLocaleString()}</div>
+                          {o.ng_disposal_ref && (
+                            <div className="mt-1 flex flex-col items-center gap-0.5">
+                              <span className={`px-2 py-0.5 rounded text-[9px] font-black border ${
+                                o.ng_disposal_status === "Completed"
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  : "bg-red-50 text-red-700 border-red-200"
+                              }`}>
+                                {o.ng_disposal_ref} • {o.ng_disposal_status}
+                              </span>
+                              {o.regrind_product_name && (
+                                <span className="text-[9px] font-bold text-purple-700">
+                                  → {o.regrind_product_name} (+{Number(o.qty_regrind_resin || 0)})
+                                </span>
+                              )}
+                            </div>
+                          )}
                         </td>
                         <td className="px-6 py-4 text-center">
                           <span
                             className={`px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider inline-flex items-center gap-1 ${
                               ["Verified_QC", "Received_FG"].includes(o.status)
                                 ? "bg-emerald-50 text-emerald-600 border border-emerald-200"
+                                : o.status === "WIP_RECEIVED_QC"
+                                ? "bg-cyan-50 text-cyan-700 border border-cyan-200"
                                 : o.status === "PENDING_REPAIR"
                                 ? "bg-purple-50 text-purple-600 border border-purple-200"
                                 : "bg-amber-50 text-amber-600 border border-amber-200 animate-pulse"
@@ -548,17 +617,39 @@ function QcGateMasterContent() {
                             ) : (
                               <Clock size={10} />
                             )}
-                            {o.status === "Verified_QC" ? "QC Lolos (OK)" : o.status}
+                            {o.status === "Verified_QC"
+                              ? "SFG QC (OK)"
+                              : o.status === "WIP_RECEIVED_QC"
+                              ? "Diterima QC (Siap Cek)"
+                              : o.status === "WIP" && o.qc_transfer_status === "In_Transit"
+                              ? "Menunggu Terima IN"
+                              : o.status}
                           </span>
+                          {o.qc_transfer_ref && (
+                            <div className="text-[9px] font-mono text-gray-400 mt-1">{o.qc_transfer_ref}</div>
+                          )}
                         </td>
                         <td className="px-6 py-4 text-center">
-                          <button
-                            onClick={() => handleOpenCheck(o)}
-                            className="px-4 py-2 rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white shadow-md shadow-emerald-200 transition-all inline-flex items-center gap-1.5"
-                          >
-                            <ClipboardCheck size={14} />
-                            <span>Check Sheet</span>
-                          </button>
+                          {o.status === "WIP" && o.qc_transfer_status && o.qc_transfer_status !== "Received" ? (
+                            <button
+                              onClick={() => setActiveTab("alur10")}
+                              className="px-3.5 py-2 rounded-xl text-[11px] font-black bg-cyan-50 hover:bg-cyan-600 text-cyan-700 hover:text-white border border-cyan-200 transition-all inline-flex items-center gap-1.5"
+                              title="Wajib konfirmasi penerimaan fisik di Tab 1 terlebih dahulu"
+                            >
+                              <FileCheck2 size={13} />
+                              <span>Terima di Tab 1 →</span>
+                            </button>
+                          ) : ["Verified_QC", "Received_FG", "Rejected"].includes(o.status) ? (
+                            <span className="text-[10px] font-bold text-gray-400 uppercase">Selesai</span>
+                          ) : (
+                            <button
+                              onClick={() => handleOpenCheck(o)}
+                              className="px-4 py-2 rounded-xl text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white shadow-md shadow-emerald-200 transition-all inline-flex items-center gap-1.5"
+                            >
+                              <ClipboardCheck size={14} />
+                              <span>Check Sheet</span>
+                            </button>
+                          )}
                         </td>
                       </tr>
                     ))
@@ -1062,18 +1153,43 @@ function QcGateMasterContent() {
             </div>
 
             <form onSubmit={handleQcSubmit} className="p-8 pt-4 overflow-y-auto flex-1 space-y-5">
-              {/* Product Info Banner */}
-              <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100 flex justify-between items-center text-xs">
-                <div>
-                  <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Produk Target</p>
-                  <p className="text-sm font-extrabold text-gray-900">{selectedOutput.product_name}</p>
-                  <p className="text-[10px] text-gray-400 font-bold">{selectedOutput.product_code}</p>
+              {/* Product Info Banner & WIP -> SFG Target */}
+              <div className="p-4 bg-gray-50 rounded-2xl border border-gray-100 space-y-3 text-xs">
+                <div className="flex justify-between items-center">
+                  <div>
+                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Produk WIP Keluar Mesin</p>
+                    <p className="text-sm font-extrabold text-gray-900">{selectedOutput.wip_product_name || selectedOutput.product_name}</p>
+                    <p className="text-[10px] text-gray-400 font-bold">{selectedOutput.wip_product_code || selectedOutput.product_code}</p>
+                  </div>
+                  <div className="text-right">
+                    <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Stok WIP Siap Cek QC</p>
+                    <p className="text-sm font-black text-emerald-700">{Number(selectedOutput.qty_ok).toLocaleString()} PCS</p>
+                    {Number(selectedOutput.qty_ng || 0) > 0 && (
+                      <p className="text-[10px] font-bold text-red-600 mt-0.5">
+                        NG Awal Mesin: {Number(selectedOutput.qty_ng).toLocaleString()} PCS
+                      </p>
+                    )}
+                  </div>
                 </div>
-                <div className="text-right">
-                  <p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Total Qty Cetak</p>
-                  <p className="text-sm font-black text-gray-900">
-                    {(Number(selectedOutput.qty_ok) + Number(selectedOutput.qty_ng)).toLocaleString()} PCS
-                  </p>
+
+                <div className="pt-2 border-t border-gray-200/70">
+                  <label className="text-[10px] font-black text-indigo-700 uppercase tracking-widest block mb-1">
+                    Produk Tujuan Setelah Lolos QC Gate (Konversi WIP → SFG / FG)
+                  </label>
+                  <select
+                    value={sfgProductId}
+                    onChange={(e) => setSfgProductId(e.target.value)}
+                    className="w-full px-3 py-2 bg-white border border-indigo-200 rounded-xl text-xs font-bold text-gray-800"
+                  >
+                    <option value={String(selectedOutput.wip_product_id || selectedOutput.default_product_id || "")}>
+                      Tetap sebagai {selectedOutput.wip_product_name || selectedOutput.product_name}
+                    </option>
+                    {sfgProducts.map((sp) => (
+                      <option key={sp.id} value={sp.id}>
+                        {sp.product_name} ({sp.product_code}) {sp.category?.category_name ? `— ${sp.category.category_name}` : ""}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 
@@ -1123,25 +1239,35 @@ function QcGateMasterContent() {
               {/* Quantities */}
               <div className="grid grid-cols-2 gap-4">
                 <div className="space-y-1.5">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Qty Lolos (OK)</label>
+                  <label className="text-xs font-black text-emerald-700 uppercase tracking-widest">Qty Lolos QC (OK → SFG/FG)</label>
                   <input
                     type="number"
                     value={qtyOk}
-                    onChange={(e) => setQtyOk(Number(e.target.value))}
+                    onChange={(e) => {
+                      const v = Math.max(0, Number(e.target.value));
+                      setQtyOk(v);
+                      const maxBatch = Number(selectedOutput.qty_ok || 0);
+                      if (v <= maxBatch) setQtyNg(Math.max(0, maxBatch - v));
+                    }}
                     min={0}
                     required
-                    className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold"
+                    className="w-full px-4 py-2.5 bg-emerald-50/50 border border-emerald-200 rounded-xl text-xs font-black text-emerald-700"
                   />
                 </div>
                 <div className="space-y-1.5">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Qty Cacat (NG)</label>
+                  <label className="text-xs font-black text-red-600 uppercase tracking-widest">Qty Cacat Temuan QC Gate (NG)</label>
                   <input
                     type="number"
                     value={qtyNg}
-                    onChange={(e) => setQtyNg(Number(e.target.value))}
+                    onChange={(e) => {
+                      const v = Math.max(0, Number(e.target.value));
+                      setQtyNg(v);
+                      const maxBatch = Number(selectedOutput.qty_ok || 0);
+                      if (v <= maxBatch) setQtyOk(Math.max(0, maxBatch - v));
+                    }}
                     min={0}
                     required
-                    className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold"
+                    className="w-full px-4 py-2.5 bg-red-50/50 border border-red-200 rounded-xl text-xs font-black text-red-600"
                   />
                 </div>
               </div>
@@ -1149,25 +1275,90 @@ function QcGateMasterContent() {
               {/* NG Section */}
               {qtyNg > 0 && (
                 <div className="p-4 bg-red-50/50 rounded-2xl border border-red-100 space-y-3">
-                  <div className="space-y-1.5">
-                    <label className="text-xs font-black text-red-800 uppercase tracking-widest">Pilih Tipe Cacat (NG)</label>
-                    <select
-                      value={ngType}
-                      onChange={(e) => setNgType(e.target.value)}
-                      required
-                      className="w-full px-4 py-2.5 bg-white border border-red-200 rounded-xl text-xs font-semibold"
-                    >
-                      <option value="">-- Pilih Tipe Cacat --</option>
-                      <option value="Short Shot">Short Shot (Kurang Bahan)</option>
-                      <option value="Sink Mark">Sink Mark (Penyusutan)</option>
-                      <option value="Flash">Flash (Sirip Tebal)</option>
-                      <option value="Bubble">Bubble (Bintik Udara)</option>
-                      <option value="Silver Streak">Silver Streak</option>
-                      <option value="Warping">Warping (Melengkung)</option>
-                      <option value="Defect Component">Defect Component (Komponen Cacat)</option>
-                      <option value="Color Contamination">Color Contamination</option>
-                    </select>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-black text-red-800 uppercase tracking-widest">Pilih Tipe Cacat (NG)</label>
+                      <select
+                        value={ngType}
+                        onChange={(e) => setNgType(e.target.value)}
+                        required
+                        className="w-full px-4 py-2.5 bg-white border border-red-200 rounded-xl text-xs font-semibold"
+                      >
+                        <option value="">-- Pilih Tipe Cacat --</option>
+                        <option value="Short Shot">Short Shot (Kurang Bahan)</option>
+                        <option value="Sink Mark">Sink Mark (Penyusutan)</option>
+                        <option value="Flash">Flash (Sirip Tebal)</option>
+                        <option value="Bubble">Bubble (Bintik Udara)</option>
+                        <option value="Silver Streak">Silver Streak</option>
+                        <option value="Warping">Warping (Melengkung)</option>
+                        <option value="Defect Component">Defect Component (Komponen Cacat)</option>
+                        <option value="Color Contamination">Color Contamination</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5">
+                      <label className="text-xs font-black text-red-800 uppercase tracking-widest">Tindakan / Alur Penyelesaian NG</label>
+                      <select
+                        value={qcNgAction}
+                        onChange={(e) => {
+                          setQcNgAction(e.target.value as any);
+                          if (e.target.value !== "Sent_To_Crusher") setQcAutoCrush(false);
+                        }}
+                        className="w-full px-4 py-2.5 bg-white border border-red-200 rounded-xl text-xs font-bold"
+                      >
+                        <option value="Sent_To_Crusher">Masuk Stock NG → Antrian Crusher</option>
+                        <option value="Rework">Hold → Perlu Perbaikan (Rework)</option>
+                        <option value="Disposed">Masuk Stock NG → Disposal</option>
+                      </select>
+                    </div>
                   </div>
+
+                  {qcNgAction === "Sent_To_Crusher" && (
+                    <div className="bg-white p-3 rounded-xl border border-purple-200 space-y-2">
+                      <label className="flex items-center gap-2 text-xs font-black text-purple-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={qcAutoCrush}
+                          onChange={(e) => setQcAutoCrush(e.target.checked)}
+                          className="rounded text-purple-600 focus:ring-purple-500"
+                        />
+                        <span>Langsung Giling di Crusher → Jadi Material Regrind Sekarang</span>
+                      </label>
+                      {qcAutoCrush && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                          <div>
+                            <label className="text-[10px] font-black text-purple-700 uppercase block mb-1">Material Hasil Crusher</label>
+                            <select
+                              value={qcRegrindProductId}
+                              onChange={(e) => setQcRegrindProductId(e.target.value)}
+                              required={qcAutoCrush}
+                              className="w-full px-3 py-2 bg-gray-50 border border-purple-200 rounded-lg text-xs font-bold"
+                            >
+                              <option value="">-- Pilih Material Crusher --</option>
+                              {regrindMaterials.map((rm) => (
+                                <option key={rm.id} value={rm.id}>
+                                  {rm.product_name} ({rm.product_code})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-[10px] font-black text-purple-700 uppercase block mb-1">Qty Hasil Crusher (Kg/Unit)</label>
+                            <input
+                              type="number"
+                              step="0.0001"
+                              min={0.0001}
+                              value={qcQtyRegrindResin}
+                              onChange={(e) => setQcQtyRegrindResin(e.target.value)}
+                              required={qcAutoCrush}
+                              placeholder="Contoh: 1.5"
+                              className="w-full px-3 py-2 bg-gray-50 border border-purple-200 rounded-lg text-xs font-black"
+                            />
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   <div className="space-y-1.5">
                     <label className="text-xs font-black text-red-800 uppercase tracking-widest">Catatan Cacat</label>
                     <textarea

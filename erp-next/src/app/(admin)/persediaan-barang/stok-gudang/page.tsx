@@ -41,6 +41,9 @@ type Product = {
     warehouse_name: string;
     warehouse_code: string;
     stock: number;
+    ng_stock?: number;
+    hold_stock?: number;
+    quarantine_stock?: number;
     aisle: string;
     min_qty: number;
     max_qty: number;
@@ -1327,6 +1330,20 @@ export default function StokGudangPage() {
                                     {stock.toLocaleString("id-ID", { minimumFractionDigits: 2 })}
                                   </span>
                                 </div>
+                                {((loc?.ng_stock || 0) > 0 || (loc?.quarantine_stock || 0) > 0) && (
+                                  <div className="flex flex-wrap justify-center gap-1 mt-1">
+                                    {(loc?.ng_stock || 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-red-50 text-red-600 border border-red-200 text-[9px] font-black">
+                                        NG: {Number(loc?.ng_stock).toLocaleString("id-ID")}
+                                      </span>
+                                    )}
+                                    {(loc?.quarantine_stock || 0) > 0 && (
+                                      <span className="px-1.5 py-0.5 rounded bg-orange-50 text-orange-600 border border-orange-200 text-[9px] font-black">
+                                        Quar: {Number(loc?.quarantine_stock).toLocaleString("id-ID")}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
                                 {loc?.hpp !== undefined && (
                                   <span className="text-[9px] text-blue-600 font-bold mt-1">
                                     HPP: Rp {Number(loc.hpp).toLocaleString("id-ID", { maximumFractionDigits: 0 })}

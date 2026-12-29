@@ -1,7 +1,8 @@
 "use client";
 
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 import { useRouter } from "next/navigation";
+import api from "@/lib/api";
 import IconRenderer from "@/components/ui/IconRenderer";
 import usePermission from "@/hooks/usePermission";
 import { useForecastEnabled, useReceiptByScheduleEnabled } from "@/lib/config";
@@ -18,7 +19,46 @@ import {
   ExternalLink,
   ChevronRight,
   PieChart,
+  Boxes,
+  ShoppingCart,
+  TrendingUp,
+  Factory,
+  Landmark,
+  RefreshCw,
+  AlertTriangle,
 } from "lucide-react";
+
+interface ExecutiveOverview {
+  inventory: {
+    ok_qty: number;
+    ng_qty: number;
+    ok_value: number;
+    ng_value: number;
+    low_stock: number;
+    pending_ng_disposals: number;
+  };
+  procurement: {
+    active_pos: number;
+    total_hutang: number;
+  };
+  sales: {
+    monthly_revenue: number;
+    total_piutang: number;
+  };
+  manufacturing: {
+    active_wos: number;
+    qc_gate_pending: number;
+    crusher_kg: number;
+  };
+  finance: {
+    total_kas_bank: number;
+    journals_month: number;
+    monthly_debit: number;
+  };
+  approvals: {
+    pending_total: number;
+  };
+}
 
 // Theme configuration per module for beautiful unique accents
 const MODULE_THEMES: Record<
@@ -151,6 +191,24 @@ export default function MainDashboardPortal() {
   const isReceiptByScheduleEnabled = useReceiptByScheduleEnabled();
 
   const [searchQuery, setSearchQuery] = useState("");
+  const [execData, setExecData] = useState<ExecutiveOverview | null>(null);
+  const [execLoading, setExecLoading] = useState(false);
+
+  const fetchExecutiveOverview = async () => {
+    setExecLoading(true);
+    try {
+      const res = await api.express.get("/home/executive-overview");
+      setExecData(res.data);
+    } catch (err) {
+      console.error("Failed to fetch executive overview", err);
+    } finally {
+      setExecLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchExecutiveOverview();
+  }, []);
 
   // Filter modules based on permission, exclude "Dashboard" itself and "Daftar Laporan" for admin
   const accessibleModules = useMemo(() => {
@@ -310,6 +368,133 @@ export default function MainDashboardPortal() {
           </div>
         </div>
       </div>
+
+      {/* ── LIVE CROSS-MODULE EXECUTIVE MONITORING BAR ── */}
+      {execData && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+              <h2 className="text-xs font-black uppercase tracking-wider text-gray-500">
+                Monitoring Real-Time Lintas Modul (Live Data)
+              </h2>
+            </div>
+            <button
+              onClick={fetchExecutiveOverview}
+              className="text-xs font-bold text-emerald-700 hover:text-emerald-900 flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-gray-200 shadow-xs transition"
+            >
+              <RefreshCw size={12} className={execLoading ? "animate-spin" : ""} /> Sync Data
+            </button>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3">
+            {accessibleModules.some((m) => m.name === "Persediaan Barang") && (
+              <div
+                onClick={() => router.push("/persediaan-barang")}
+                className="bg-white rounded-2xl border border-gray-100 p-4 shadow-xs hover:shadow-md hover:border-amber-300 transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[10px] font-black uppercase text-amber-600">Stok OK & NG</span>
+                  <Boxes size={15} className="text-amber-500" />
+                </div>
+                <p className="text-base font-black text-gray-900 truncate">
+                  {Number(execData.inventory.ok_qty || 0).toLocaleString("id-ID")} OK
+                </p>
+                <p className="text-[11px] font-bold text-rose-600 truncate mt-0.5">
+                  {Number(execData.inventory.ng_qty || 0).toLocaleString("id-ID")} NG ({execData.inventory.pending_ng_disposals} Open)
+                </p>
+              </div>
+            )}
+
+            {accessibleModules.some((m) => m.name === "Supplier & Pembelian") && (
+              <div
+                onClick={() => router.push("/supplier-pembelian")}
+                className="bg-white rounded-2xl border border-gray-100 p-4 shadow-xs hover:shadow-md hover:border-emerald-300 transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[10px] font-black uppercase text-emerald-600">Pembelian & AP</span>
+                  <ShoppingCart size={15} className="text-emerald-500" />
+                </div>
+                <p className="text-base font-black text-gray-900 truncate">
+                  {Number(execData.procurement.active_pos || 0)} PO Aktif
+                </p>
+                <p className="text-[11px] font-semibold text-gray-500 truncate mt-0.5">
+                  Hutang: Rp {Number(execData.procurement.total_hutang || 0).toLocaleString("id-ID")}
+                </p>
+              </div>
+            )}
+
+            {accessibleModules.some((m) => m.name === "Customer & Penjualan") && (
+              <div
+                onClick={() => router.push("/customer-penjualan")}
+                className="bg-white rounded-2xl border border-gray-100 p-4 shadow-xs hover:shadow-md hover:border-blue-300 transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[10px] font-black uppercase text-blue-600">Penjualan (Bln Ini)</span>
+                  <TrendingUp size={15} className="text-blue-500" />
+                </div>
+                <p className="text-base font-black text-gray-900 truncate">
+                  Rp {Number(execData.sales.monthly_revenue || 0).toLocaleString("id-ID")}
+                </p>
+                <p className="text-[11px] font-semibold text-gray-500 truncate mt-0.5">
+                  Piutang: Rp {Number(execData.sales.total_piutang || 0).toLocaleString("id-ID")}
+                </p>
+              </div>
+            )}
+
+            {accessibleModules.some((m) => m.name === "Manufacturing") && (
+              <div
+                onClick={() => router.push("/manufacturing/dashboard-transaksi")}
+                className="bg-white rounded-2xl border border-gray-100 p-4 shadow-xs hover:shadow-md hover:border-purple-300 transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[10px] font-black uppercase text-purple-600">Produksi & QC</span>
+                  <Factory size={15} className="text-purple-500" />
+                </div>
+                <p className="text-base font-black text-gray-900 truncate">
+                  {Number(execData.manufacturing.active_wos || 0)} WO • {Number(execData.manufacturing.qc_gate_pending || 0)} QC
+                </p>
+                <p className="text-[11px] font-semibold text-gray-500 truncate mt-0.5">
+                  Crusher: {Number(execData.manufacturing.crusher_kg || 0).toLocaleString("id-ID")} Kg
+                </p>
+              </div>
+            )}
+
+            {(accessibleModules.some((m) => m.name === "Kas/Bank") || accessibleModules.some((m) => m.name === "General Ledger")) && (
+              <div
+                onClick={() => router.push("/general-ledger")}
+                className="bg-white rounded-2xl border border-gray-100 p-4 shadow-xs hover:shadow-md hover:border-teal-300 transition cursor-pointer"
+              >
+                <div className="flex items-center justify-between mb-2">
+                  <span className="text-[10px] font-black uppercase text-teal-600">Kas/Bank & GL</span>
+                  <Landmark size={15} className="text-teal-500" />
+                </div>
+                <p className="text-base font-black text-gray-900 truncate">
+                  Rp {Number(execData.finance.total_kas_bank || 0).toLocaleString("id-ID")}
+                </p>
+                <p className="text-[11px] font-semibold text-gray-500 truncate mt-0.5">
+                  {Number(execData.finance.journals_month || 0)} Jurnal Bulan Ini
+                </p>
+              </div>
+            )}
+
+            <div
+              onClick={() => router.push("/budgeting/approval-request")}
+              className="bg-white rounded-2xl border border-gray-100 p-4 shadow-xs hover:shadow-md hover:border-rose-300 transition cursor-pointer"
+            >
+              <div className="flex items-center justify-between mb-2">
+                <span className="text-[10px] font-black uppercase text-rose-600">Approval Queue</span>
+                <AlertTriangle size={15} className="text-rose-500" />
+              </div>
+              <p className="text-base font-black text-gray-900 truncate">
+                {Number(execData.approvals.pending_total || 0)} Pending
+              </p>
+              <p className="text-[11px] font-semibold text-gray-500 truncate mt-0.5">
+                Klik untuk review persetujuan
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── EMPTY STATE ── */}
       {filteredModules.length === 0 && (

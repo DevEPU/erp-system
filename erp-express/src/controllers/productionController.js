@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const approvalService = require('../services/approvalService');
+const stockService = require('../services/stockService');
 
 async function getActiveMppApprovalRule(connection) {
     const [rows] = await connection.execute(
@@ -205,8 +206,10 @@ exports.createPlanningProduksi = async (req, res) => {
             machine_id, 
             operator_name, 
             operator_lead,
+            supervisor_name,
             shift, 
             shift_hours,
+            shifts_data,
             uph_used,
             downtime_reason,
             target_qty, 
@@ -224,68 +227,94 @@ exports.createPlanningProduksi = async (req, res) => {
             return res.status(400).json({ message: 'Product ID, Order Sheet ID, or Work Order ID, target quantity, start date and end date are required' });
         }
 
-        const proCode = await generatePROReference(connection);
         const activeMppRule = (!wo_id && !skip_approval) ? await getActiveMppApprovalRule(connection) : null;
-        let initialStatus = activeMppRule ? 'Waiting for Approval' : 'Rencana';
+        const isMultiShift = Array.isArray(shifts_data) && shifts_data.length > 0;
+        const shiftEntries = isMultiShift
+            ? shifts_data
+            : [{
+                shift: shift || 1,
+                operator_lead: operator_lead || null,
+                supervisor_name: supervisor_name || null,
+                operator_name: operator_name || '',
+                target_qty: target_qty
+            }];
 
-        const [insResult] = await connection.execute(
-            `INSERT INTO planning_produksi 
-                (pro_code, wo_id, order_sheet_id, product_id, mold_id, machine_id, operator_name, operator_lead, shift, shift_hours, uph_used, downtime_reason, target_qty, actual_qty, start_date, end_date, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NOW(), NOW())`,
-            [
-                proCode, 
-                wo_id || null, 
-                order_sheet_id || null, 
-                product_id || null, 
-                mold_id || null, 
-                machine_id || null, 
-                operator_name || '', 
-                operator_lead || null,
-                shift || 1, 
-                shift_hours || 7.00,
-                uph_used || null,
-                downtime_reason || null,
-                target_qty, 
-                effStartDate, 
-                effEndDate,
-                initialStatus
-            ]
-        );
-        const newProId = insResult.insertId;
+        const groupCode = isMultiShift && shifts_data.length > 1
+            ? `SG-${Date.now()}-${Math.floor(Math.random() * 1000)}`
+            : null;
 
+        const createdItems = [];
         let requiresApproval = false;
         let approvalId = null;
 
-        if (activeMppRule) {
-            const approval = await approvalService.createRequest(
-                'Modules\\Manufacturing\\Entities\\MPP',
-                newProId,
-                activeMppRule.type_id,
-                Number(target_qty || 0),
-                userId,
-                connection,
-                { syncPendingStatus: true }
+        for (const entry of shiftEntries) {
+            const proCode = await generatePROReference(connection);
+            let initialStatus = activeMppRule ? 'Waiting for Approval' : 'Rencana';
+            const entryTarget = Number(entry.target_qty || target_qty);
+
+            const [insResult] = await connection.execute(
+                `INSERT INTO planning_produksi 
+                    (pro_code, wo_id, order_sheet_id, product_id, mold_id, machine_id, operator_name, operator_lead, supervisor_name, shift, shift_group_code, shift_hours, uph_used, downtime_reason, target_qty, actual_qty, start_date, end_date, status, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, NOW(), NOW())`,
+                [
+                    proCode, 
+                    wo_id || null, 
+                    order_sheet_id || null, 
+                    product_id || null, 
+                    mold_id || null, 
+                    machine_id || null, 
+                    entry.operator_name || '', 
+                    entry.operator_lead || null,
+                    entry.supervisor_name || null,
+                    Number(entry.shift || shift || 1),
+                    groupCode,
+                    shift_hours || 7.00,
+                    uph_used || null,
+                    downtime_reason || null,
+                    entryTarget, 
+                    effStartDate, 
+                    effEndDate,
+                    initialStatus
+                ]
             );
-            if (approval.status === 'pending') {
-                requiresApproval = true;
-                approvalId = approval.id;
-                initialStatus = 'Waiting for Approval';
-            } else {
-                initialStatus = 'Rencana';
-                await connection.execute('UPDATE planning_produksi SET status = "Rencana" WHERE id = ?', [newProId]);
+            const newProId = insResult.insertId;
+
+            if (activeMppRule) {
+                const approval = await approvalService.createRequest(
+                    'Modules\\Manufacturing\\Entities\\MPP',
+                    newProId,
+                    activeMppRule.type_id,
+                    entryTarget,
+                    userId,
+                    connection,
+                    { syncPendingStatus: true }
+                );
+                if (approval.status === 'pending') {
+                    requiresApproval = true;
+                    if (!approvalId) approvalId = approval.id;
+                    initialStatus = 'Waiting for Approval';
+                } else {
+                    initialStatus = 'Rencana';
+                    await connection.execute('UPDATE planning_produksi SET status = "Rencana" WHERE id = ?', [newProId]);
+                }
             }
+
+            createdItems.push({ id: newProId, pro_code: proCode, shift: Number(entry.shift || 1), status: initialStatus });
         }
 
         await connection.commit();
+        const codesText = createdItems.map(c => c.pro_code).join(', ');
         return res.status(201).json({
             success: true,
             requires_approval: requiresApproval,
             approval_id: approvalId,
-            message: requiresApproval
-                ? `MPP ${proCode} berhasil dibuat dan menunggu persetujuan (Approval Request).`
-                : 'Planning Produksi (PrO) created successfully',
-            pro_code: proCode,
-            data: { id: newProId, pro_code: proCode, status: initialStatus }
+            message: createdItems.length > 1
+                ? `${createdItems.length} MPP (Shift 1-3: ${codesText}) berhasil dibuat${requiresApproval ? ' dan menunggu persetujuan.' : '.'}`
+                : requiresApproval
+                    ? `MPP ${createdItems[0].pro_code} berhasil dibuat dan menunggu persetujuan (Approval Request).`
+                    : 'Planning Produksi (PrO) created successfully',
+            pro_code: createdItems[0].pro_code,
+            data: createdItems.length > 1 ? createdItems : createdItems[0]
         });
 
     } catch (error) {
@@ -491,6 +520,7 @@ exports.updatePlanningProduksi = async (req, res) => {
                 ['status', status],
                 ['operator_name', operator_name],
                 ['operator_lead', operator_lead],
+                ['supervisor_name', req.body.supervisor_name],
                 ['machine_id', machine_id],
                 ['shift', shift],
                 ['shift_hours', shift_hours],
@@ -684,44 +714,27 @@ exports.pausePlanningProduksi = async (req, res) => {
     return exports.updatePlanningProduksi(req, res);
 };
 
-// Helper to add stock in a warehouse and update products table
-async function addStock(connection, productId, warehouseId, qty, hpp = 0, supplierId = null) {
-    let query = `SELECT id, qty_stock FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ?`;
-    let params = [productId, warehouseId];
-    if (supplierId !== null) {
-        query += ` AND supplier_id = ?`;
-        params.push(supplierId);
-    } else {
-        query += ` AND supplier_id IS NULL`;
-    }
-    const [rows] = await connection.execute(query, params);
-    if (rows.length > 0) {
-        await connection.execute(
-            `UPDATE warehouse_stocks SET qty_stock = qty_stock + ?, updated_at = NOW() WHERE id = ?`,
-            [qty, rows[0].id]
-        );
-    } else {
-        await connection.execute(
-            `INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, hpp, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
-            [productId, warehouseId, supplierId, qty, hpp]
-        );
-    }
-    await connection.execute(
-        `UPDATE products SET product_quantity = product_quantity + ? WHERE id = ?`,
-        [qty, productId]
-    );
+// Helper to add OK stock in a warehouse and sync product_locations + products.product_quantity
+async function addStock(connection, productId, warehouseId, qty, hpp = 0, supplierId = null, condition = 'OK') {
+    await stockService.adjustWarehouseStock(connection, {
+        productId,
+        warehouseId,
+        qty,
+        condition,
+        supplierId,
+        hpp: Number(hpp || 0) > 0 ? Number(hpp) : null
+    });
 }
 
-// Helper to deduct stock from a warehouse and update products table
-async function deductStock(connection, productId, warehouseId, qty, supplierId = null) {
-    let query = `SELECT id, qty_stock FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ?`;
-    let params = [productId, warehouseId];
+// Helper to deduct OK stock from a warehouse and sync product_locations + products.product_quantity
+async function deductStock(connection, productId, warehouseId, qty, supplierId = null, condition = 'OK') {
+    let query = `SELECT id, qty_stock FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') = ?`;
+    let params = [productId, warehouseId, condition];
     if (supplierId !== null) {
         query += ` AND supplier_id = ?`;
         params.push(supplierId);
     } else {
-        query += ` AND supplier_id IS NULL`;
+        query += ` AND (supplier_id IS NULL OR supplier_id = 0)`;
     }
     const [rows] = await connection.execute(query, params);
     const available = rows.length > 0 ? Number(rows[0].qty_stock) : 0;
@@ -730,31 +743,71 @@ async function deductStock(connection, productId, warehouseId, qty, supplierId =
         const pName = pRows[0]?.product_name || `Product ID ${productId}`;
         throw new Error(`Stok tidak mencukupi untuk ${pName}. Dibutuhkan: ${qty}, Tersedia: ${available}`);
     }
-    await connection.execute(
-        `UPDATE warehouse_stocks SET qty_stock = qty_stock - ?, updated_at = NOW() WHERE id = ?`,
-        [qty, rows[0].id]
-    );
-    await connection.execute(
-        `UPDATE products SET product_quantity = GREATEST(0, product_quantity - ?) WHERE id = ?`,
-        [qty, productId]
-    );
+    await stockService.adjustWarehouseStock(connection, {
+        productId,
+        warehouseId,
+        qty: -qty,
+        condition,
+        supplierId
+    });
 }
+
+// Helper: case-insensitive BOM item type checks matching DB strings ('Work in Progress', 'WIP', 'Raw Material', 'Crusher')
+const isWipItemType = (t) => {
+    const s = String(t || '').trim().toLowerCase();
+    return s === 'wip' || s === 'work in progress';
+};
+const isRawOrCrusherItemType = (t) => {
+    const s = String(t || '').trim().toLowerCase();
+    return s === 'raw' || s === 'raw material' || s === 'crusher';
+};
 
 exports.getProductionOutputs = async (req, res) => {
     try {
         const [rows] = await db.query(`
             SELECT po.*, 
-                   pro.pro_code, 
+                   pro.pro_code,
+                   pro.wo_id,
                    os.reference as os_reference,
-                   wo.reference as wo_reference, 
-                   COALESCE(p.product_name, wo_p.product_name) as product_name, 
-                   COALESCE(p.product_code, wo_p.product_code) as product_code
+                   wo.reference as wo_reference,
+                   COALESCE(p.id, wo.parent_product_id) as default_product_id,
+                   COALESCE(wp.product_name, p.product_name, wo_p.product_name) as wip_product_name,
+                   COALESCE(wp.product_code, p.product_code, wo_p.product_code) as wip_product_code,
+                   COALESCE(sp.product_name, wp.product_name, p.product_name, wo_p.product_name) as product_name, 
+                   COALESCE(sp.product_code, wp.product_code, p.product_code, wo_p.product_code) as product_code,
+                   sp.product_name as sfg_product_name,
+                   sp.product_code as sfg_product_code,
+                   ngd.id as linked_ng_disposal_id,
+                   ngd.reference_no as ng_disposal_ref,
+                   ngd.status as ng_disposal_status,
+                   ngd.action_taken as ng_disposal_action,
+                   ngd.ng_total_value as ng_total_value,
+                   ngd.regrind_product_id as regrind_product_id,
+                   ngd.qty_regrind_resin as qty_regrind_resin,
+                   ngd.regrind_total_value as regrind_total_value,
+                   rp.product_name as regrind_product_name,
+                   rp.product_code as regrind_product_code,
+                   itq.id as qc_transfer_id,
+                   itq.reference_no as qc_transfer_ref,
+                   itq.status as qc_transfer_status
             FROM production_outputs po
             JOIN planning_produksi pro ON po.pro_id = pro.id
             LEFT JOIN order_sheets os ON pro.order_sheet_id = os.id
             LEFT JOIN products p ON pro.product_id = p.id
             LEFT JOIN work_orders wo ON pro.wo_id = wo.id
             LEFT JOIN products wo_p ON wo.parent_product_id = wo_p.id
+            LEFT JOIN products wp ON po.wip_product_id = wp.id
+            LEFT JOIN products sp ON po.sfg_product_id = sp.id
+            LEFT JOIN ng_disposals ngd ON COALESCE(
+                po.ng_disposal_id,
+                (SELECT id FROM ng_disposals d2 WHERE d2.source_id = po.id AND d2.source_type IN ('Production', 'QC_Gate') ORDER BY d2.id DESC LIMIT 1)
+            ) = ngd.id
+            LEFT JOIN products rp ON ngd.regrind_product_id = rp.id
+            LEFT JOIN internal_transfers itq ON itq.id = (
+                SELECT it2.id FROM internal_transfers it2
+                WHERE it2.transfer_type = 'PROD_TO_QC' AND it2.source_document_id = po.id
+                ORDER BY it2.id DESC LIMIT 1
+            )
             ORDER BY po.id DESC
         `);
         return res.json({ success: true, data: serialize(rows) });
@@ -767,7 +820,10 @@ exports.receiveProductionOutput = async (req, res) => {
     const connection = await db.getConnection();
     try {
         await connection.beginTransaction();
-        const { pro_id, qty_ok, qty_ng, type, component_ng_list, ng_type, notes, ng_category } = req.body;
+        const {
+            pro_id, qty_ok, qty_ng, type, component_ng_list, ng_type, notes, ng_category,
+            wip_product_id, auto_crush = false, regrind_product_id = null, qty_regrind_resin = 0
+        } = req.body;
 
         if (!pro_id || qty_ok === undefined || qty_ng === undefined) {
             return res.status(400).json({ message: 'Planning Produksi ID, Qty OK, and Qty NG are required' });
@@ -776,7 +832,7 @@ exports.receiveProductionOutput = async (req, res) => {
         let qtyOk = Number(qty_ok);
         let qtyNg = Number(qty_ng);
 
-        // 1. Validate PrO and fetch Finished Good details
+        // 1. Validate PrO and fetch Finished Good / WIP details
         const [proRows] = await connection.execute(`
             SELECT pro.*, p.product_code as pro_product_code, p.product_name as pro_product_name,
                    wo.parent_product_id, wo_p.product_code as wo_product_code, wo_p.product_name as wo_product_name
@@ -792,23 +848,22 @@ exports.receiveProductionOutput = async (req, res) => {
         
         const pro = proRows[0];
         const fgCode = pro.pro_product_code || pro.wo_product_code;
-        const targetProductId = pro.product_id || pro.parent_product_id;
+        const targetProductId = Number(wip_product_id || pro.product_id || pro.parent_product_id);
 
         if (!targetProductId || !fgCode) {
             return res.status(400).json({ message: 'Finished Good product code or ID not found on associated PrO/Work Order' });
         }
 
-        // Fetch target product code
         const [targetProdRows] = await connection.execute('SELECT product_code, product_name FROM products WHERE id = ?', [targetProductId]);
         if (targetProdRows.length === 0) {
             return res.status(400).json({ message: 'Target product not found' });
         }
         const targetProductCode = targetProdRows[0].product_code;
 
-        // 2. Fetch active BOM of Finished Good
-        const [bomRows] = await connection.execute(
-            'SELECT id, finished_good_qty FROM boms WHERE finished_good_code = ? AND status = "Aktif" LIMIT 1',
-            [fgCode]
+        // 2. Fetch active BOM (search by targetProductCode first, then fgCode)
+        let [bomRows] = await connection.execute(
+            'SELECT id, finished_good_qty FROM boms WHERE (finished_good_code = ? OR finished_good_code = ?) AND status = "Aktif" LIMIT 1',
+            [targetProductCode, fgCode]
         );
         if (bomRows.length === 0) {
             return res.status(400).json({ message: `Active BOM for Finished Good ${fgCode} not found` });
@@ -816,46 +871,103 @@ exports.receiveProductionOutput = async (req, res) => {
         const bomId = bomRows[0].id;
         const bomQty = Number(bomRows[0].finished_good_qty || 1);
 
-        // Fetch all items in this BOM
         const [bomItems] = await connection.execute(
             'SELECT * FROM bom_items WHERE bom_id = ?',
             [bomId]
         );
 
-        // Determine if targetProduct is a WIP inside this BOM
-        const wipItem = bomItems.find(item => item.product_code === targetProductCode && item.item_type === 'WIP');
-        
+        const wipItem = bomItems.find(item => item.product_code === targetProductCode && isWipItemType(item.item_type))
+            || bomItems.find(item => isWipItemType(item.item_type));
+
         let inputs = [];
-        if (wipItem) {
-            // Multi-level BOM: Target is a WIP, inputs are its children
+        if (wipItem && wipItem.product_code === targetProductCode) {
             inputs = bomItems.filter(item => item.parent_item_id === wipItem.id);
         } else {
-            // Flat BOM: Target is FG itself, inputs are root items
             inputs = bomItems.filter(item => item.parent_item_id === null && item.product_code !== targetProductCode);
         }
 
-        // Resolve input product IDs and identify resin
         const resolvedInputs = [];
         let resinItem = null;
+        let crusherBomItem = null;
         for (const item of inputs) {
-            const [pRows] = await connection.execute('SELECT id, product_unit FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
+            const [pRows] = await connection.execute('SELECT id, product_unit, product_type FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
             if (pRows.length > 0) {
                 const inputProductId = pRows[0].id;
                 const unit = pRows[0].product_unit || '';
-                const isResin = (item.item_type === 'RAW' && (unit.toLowerCase() === 'kg' || unit.toLowerCase() === 'g' || item.product_code.startsWith('EPPP')));
-                
+                const pType = String(pRows[0].product_type || '').toLowerCase();
+                const isCrusherMat = pType === 'crusher' || String(item.product_code).startsWith('EPCH');
+                const isResin = isRawOrCrusherItemType(item.item_type) && (unit.toLowerCase() === 'kg' || unit.toLowerCase() === 'g' || String(item.product_code).startsWith('EPPP'));
+
                 resolvedInputs.push({
                     ...item,
                     productId: inputProductId,
                     unit,
                     isResin
                 });
-                
-                if (isResin) {
-                    resinItem = {
-                        productId: inputProductId,
-                        qtyPerWip: Number(item.qty) / bomQty
-                    };
+
+                if (isCrusherMat && !crusherBomItem) {
+                    crusherBomItem = { productId: inputProductId, qtyPerWip: Number(item.qty) / bomQty };
+                }
+                if (isResin && !resinItem) {
+                    resinItem = { productId: inputProductId, qtyPerWip: Number(item.qty) / bomQty };
+                }
+            }
+        }
+
+        // Apply WO Material Mixing substitutions for backflush:
+        // If raw materials in the BOM were converted into a Material Mixing product in PREP,
+        // deduct the Material Mixing product from PROD instead of the original raw materials.
+        if (pro.wo_id) {
+            const [mixSubs] = await connection.execute(
+                `SELECT DISTINCT source_product_id, mixing_product_id
+                 FROM wo_mixing_substitutions
+                 WHERE work_order_id = ?`,
+                [pro.wo_id]
+            );
+            if (mixSubs.length > 0) {
+                const subMap = new Map();
+                for (const s of mixSubs) {
+                    subMap.set(Number(s.source_product_id), Number(s.mixing_product_id));
+                }
+
+                const mergedMixInputs = new Map();
+                const nonSubstitutedInputs = [];
+
+                for (const item of resolvedInputs) {
+                    const targetMixId = subMap.get(Number(item.productId));
+                    if (targetMixId) {
+                        const existing = mergedMixInputs.get(targetMixId);
+                        if (existing) {
+                            existing.qty = Number(existing.qty) + Number(item.qty);
+                            existing.substitutedFrom.push(item.product_code);
+                        } else {
+                            const [mpRows] = await connection.execute(
+                                'SELECT id, product_code, product_name, product_unit FROM products WHERE id = ? LIMIT 1',
+                                [targetMixId]
+                            );
+                            const mp = mpRows[0];
+                            mergedMixInputs.set(targetMixId, {
+                                ...item,
+                                productId: targetMixId,
+                                product_code: mp?.product_code || item.product_code,
+                                product_name: mp?.product_name || 'Material Mixing',
+                                unit: mp?.product_unit || item.unit,
+                                qty: Number(item.qty),
+                                isResin: true,
+                                isMixedSubstitute: true,
+                                substitutedFrom: [item.product_code]
+                            });
+                        }
+                    } else {
+                        nonSubstitutedInputs.push(item);
+                    }
+                }
+
+                if (mergedMixInputs.size > 0) {
+                    resolvedInputs.length = 0;
+                    resolvedInputs.push(...nonSubstitutedInputs, ...mergedMixInputs.values());
+                    const firstMix = [...mergedMixInputs.values()][0];
+                    resinItem = { productId: firstMix.productId, qtyPerWip: Number(firstMix.qty) / bomQty };
                 }
             }
         }
@@ -883,93 +995,229 @@ exports.receiveProductionOutput = async (req, res) => {
         const totalCycles = qtyOk + qtyNg;
 
         // 3. Deduct consumed materials from Gudang Produksi (warehouse_id = 2)
+        //    - Stock sent to PROD stays in PROD (WH 2).
+        //    - NG consumes leftover OK stock in PROD first; NG stays in PROD (WH 2, condition='NG').
+        //    - Only create replacement/additional material request if shortage exceeds leftover in PROD.
+        const getWhOkStock = async (productId, warehouseId) => {
+            const [rows] = await connection.execute(
+                `SELECT COALESCE(SUM(qty_stock), 0) as qty_ok
+                 FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = ?
+                   AND COALESCE(stock_condition, 'OK') = 'OK'
+                   AND (supplier_id IS NULL OR supplier_id = 0)`,
+                [productId, warehouseId]
+            );
+            return Number(rows[0]?.qty_ok || 0);
+        };
+
+        const compNgList = (type === 'insert' && Array.isArray(component_ng_list)) ? component_ng_list : [];
+        const prodStockSummary = [];
+        const additionalMaterialRequests = [];
+
         for (const item of resolvedInputs) {
-            const qtyNeeded = totalCycles * Number(item.qty) / bomQty;
-            // Masing-masing input dipotong dari Gudang Produksi
-            await deductStock(connection, item.productId, 2, qtyNeeded);
+            const usagePerWip = Number(item.qty) / bomQty;
+            const isInsertComp = type === 'insert'
+                && !item.isMixedSubstitute
+                && !(resinItem && item.productId === resinItem.productId)
+                && !(crusherBomItem && item.productId === crusherBomItem.productId);
+
+            const qtyNeededForOk = Number((qtyOk * usagePerWip).toFixed(4));
+            let qtyNeededForNg = Number((qtyNg * usagePerWip).toFixed(4));
+            let compNgQty = 0;
+
+            if (isInsertComp) {
+                const compNgInput = compNgList.find(c => Number(c.product_id) === Number(item.productId));
+                if (compNgInput) {
+                    compNgQty = Number(compNgInput.qty || 0);
+                } else if (qtyNg > 0 && compNgList.length === 0) {
+                    compNgQty = qtyNeededForNg;
+                }
+                // Insert molding components salvaged from NG parts remain OK in PROD;
+                // only permanently NG components consume leftover OK stock.
+                qtyNeededForNg = Number(compNgQty.toFixed(4));
+            }
+
+            const qtyNeededTotal = Number((qtyNeededForOk + qtyNeededForNg).toFixed(4));
+            const availableOkInProd = await getWhOkStock(item.productId, 2);
+
+            if (availableOkInProd < qtyNeededForOk) {
+                const [pRows] = await connection.execute('SELECT product_name, product_code FROM products WHERE id = ?', [item.productId]);
+                const pName = pRows[0]?.product_name || item.product_code || `Product ID ${item.productId}`;
+                throw new Error(
+                    `Stok di Gudang Produksi (PROD) tidak mencukupi untuk hasil OK ${pName}. Dibutuhkan: ${qtyNeededForOk}, Tersedia OK di PROD: ${availableOkInProd}.`
+                );
+            }
+
+            let deductedOk = qtyNeededTotal;
+            let ngCoveredByProd = qtyNeededForNg;
+            let shortageQty = 0;
+
+            if (availableOkInProd < qtyNeededTotal) {
+                // Consume all leftover OK in PROD first, then request ONLY the shortage
+                const leftoverForNg = Number((availableOkInProd - qtyNeededForOk).toFixed(4));
+                deductedOk = availableOkInProd;
+                ngCoveredByProd = Math.max(0, leftoverForNg);
+                shortageQty = Number((qtyNeededTotal - availableOkInProd).toFixed(4));
+            }
+
+            if (deductedOk > 0) {
+                await deductStock(connection, item.productId, 2, deductedOk);
+            }
+
+            const remainingOkAfter = Number((availableOkInProd - deductedOk).toFixed(4));
+            prodStockSummary.push({
+                productId: item.productId,
+                productCode: item.product_code,
+                unit: item.unit,
+                isInsertComp,
+                availableBefore: availableOkInProd,
+                usedForOk: qtyNeededForOk,
+                ngCoveredByProd,
+                remainingOkAfter,
+                shortageQty
+            });
         }
 
-        // 4. Record production output
+        // 4. Record production output (WIP ready for QC Gate inspection)
         const [result] = await connection.execute(
-            `INSERT INTO production_outputs (pro_id, qty_ok, qty_ng, ng_type, notes, ng_category, status, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, 'WIP', NOW(), NOW())`,
-            [pro_id, qtyOk, qtyNg, ng_type || null, notes || null, ng_category || null]
+            `INSERT INTO production_outputs (pro_id, wip_product_id, qty_ok, qty_ng, ng_type, notes, ng_category, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, 'WIP', NOW(), NOW())`,
+            [pro_id, targetProductId, qtyOk, qtyNg, ng_type || null, notes || null, ng_category || null]
         );
         const outputId = result.insertId;
 
-        // 5. Add WIP OK to Gudang Produksi (warehouse_id = 2)
+        // 5. Auto-create PROD_TO_QC transfer (In_Transit) for OK WIP output so QC must verify receipt BEFORE Check Sheet Mutu!
+        //    (Stock leaves PROD (2) into In_Transit and enters QC Gate warehouse (7) ONLY after QC confirms receipt.)
+        let qcTransferRef = null;
+        let qcTransferId = null;
         if (qtyOk > 0) {
-            await addStock(connection, targetProductId, 2, qtyOk);
+            const [qcWhRows] = await connection.execute(
+                "SELECT id FROM warehouses WHERE id = 7 OR UPPER(short_name) = 'QC' OR code = '007' ORDER BY (id = 7) DESC LIMIT 1"
+            );
+            const qcWhId = qcWhRows.length > 0 ? Number(qcWhRows[0].id) : 7;
+
+            // Record WIP OK briefly in PROD (2) then deduct as shipped In_Transit to QC Gate
+            const now = new Date();
+            const year = now.getFullYear().toString().slice(-2);
+            const month = String(now.getMonth() + 1).padStart(2, '0');
+            const prefix = `P2Q/EPU/${year}/${month}/`;
+            const [latestTrf] = await connection.execute(
+                'SELECT reference_no FROM internal_transfers WHERE reference_no LIKE ? ORDER BY id DESC LIMIT 1',
+                [`P2Q/EPU/${year}/%`]
+            );
+            let seq = 1;
+            if (latestTrf.length > 0) {
+                const parts = latestTrf[0].reference_no.split('/');
+                const lastNum = parseInt(parts[parts.length - 1], 10);
+                if (!isNaN(lastNum)) seq = lastNum + 1;
+            }
+            qcTransferRef = `${prefix}${String(seq).padStart(4, '0')}`;
+
+            const [trfRes] = await connection.execute(
+                `INSERT INTO internal_transfers (
+                    reference_no, transfer_type, from_warehouse_id, to_warehouse_id,
+                    source_document_id, source_reference, status, transferred_by,
+                    transfer_date, notes, created_at, updated_at
+                 ) VALUES (?, 'PROD_TO_QC', 2, ?, ?, ?, 'In_Transit', ?, ?, ?, NOW(), NOW())`,
+                [
+                    qcTransferRef,
+                    qcWhId,
+                    outputId,
+                    pro.pro_code || `PRO-${pro_id}`,
+                    req.user?.name || pro.operator_name || 'Operator Produksi',
+                    now.toISOString().split('T')[0],
+                    notes || `Pengiriman otomatis hasil realisasi produksi ${pro.pro_code || pro_id} ke QC Gate`
+                ]
+            );
+            qcTransferId = trfRes.insertId;
+
+            const [tProd] = await connection.execute('SELECT product_unit FROM products WHERE id = ?', [targetProductId]);
+            await connection.execute(
+                `INSERT INTO internal_transfer_details (
+                    transfer_id, product_id, supplier_id, qty_sent, qty_received, qty_rejected, unit, notes, created_at, updated_at
+                 ) VALUES (?, ?, NULL, ?, 0, 0, ?, ?, NOW(), NOW())`,
+                [qcTransferId, targetProductId, qtyOk, tProd[0]?.product_unit || 'PCS', `Output Realisasi #${outputId}`]
+            );
         }
 
-        // 6. Handle WIP NG Crusher & Recycle return to Gudang Matkom (warehouse_id = 1)
-        if (qtyNg > 0 && resinItem) {
-            const resinReturnedQty = qtyNg * resinItem.qtyPerWip;
-            
-            // Tambahkan kembali stok Resin hasil gilingan ke Gudang Matkom
-            await addStock(connection, resinItem.productId, 1, resinReturnedQty);
-            
-            // Log ke crusher_logs
-            await connection.execute(
-                `INSERT INTO crusher_logs (production_output_id, component_product_id, qty_ng_component, qty_regrind_resin, action, created_at, updated_at)
-                 VALUES (?, ?, 0, ?, 'Crushed and Returned to Matkom', NOW(), NOW())`,
-                [outputId, resinItem.productId, resinReturnedQty]
-            );
+        // 6. Synchronize Machine WIP NG into Stock NG (WH=2 PROD) + ng_disposals (or immediate Crusher if auto_crush=true)
+        let ngDisposalResult = null;
+        if (qtyNg > 0) {
+            const effectiveRegrindId = regrind_product_id ? Number(regrind_product_id) : (crusherBomItem?.productId || resinItem?.productId || null);
+            const effectiveRegrindQty = Number(qty_regrind_resin || 0) > 0
+                ? Number(qty_regrind_resin)
+                : (resinItem ? qtyNg * resinItem.qtyPerWip : (crusherBomItem ? qtyNg * crusherBomItem.qtyPerWip : 0));
 
-            // Handle Component salvage for insert molding NG
-            if (type === 'insert') {
-                const compNgList = component_ng_list || [];
-                
-                // Cari item komponen (selain resin) di list inputs
-                for (const item of resolvedInputs) {
-                    if (item.productId === resinItem.productId) continue; // skip resin
+            const reasonText = [ng_category, ng_type].filter(Boolean).join(' - ') || 'NG Keluar dari Mesin (WIP)';
+            ngDisposalResult = await stockService.createLinkedNgRecord(connection, {
+                productId: targetProductId,
+                warehouseId: 2,
+                qty: qtyNg,
+                condition: 'NG',
+                sourceType: 'Production',
+                sourceId: outputId,
+                workOrderId: pro.wo_id || null,
+                actionTaken: 'Sent_To_Crusher',
+                reason: reasonText,
+                notes: notes || `NG Mesin PrO ${pro.pro_code || pro_id}`,
+                processedBy: req.user?.name || pro.operator_name || 'Operator Produksi',
+                userId: req.user?.id || 1,
+                addStockToWarehouse: true,
+                autoCrush: Boolean(auto_crush && effectiveRegrindId && effectiveRegrindQty > 0),
+                regrindProductId: effectiveRegrindId,
+                qtyRegrindResin: effectiveRegrindQty
+            });
 
-                    // Cek jika operator menginput ada komponen yang ikut NG/rusak
-                    const compNgInput = compNgList.find(c => Number(c.product_id) === Number(item.productId));
-                    
-                    const totalCompInNg = qtyNg * Number(item.qty) / bomQty;
-                    let compNgQty = 0;
-                    if (compNgInput) {
-                        compNgQty = Number(compNgInput.qty);
-                    } else if (qtyNg > 0) {
-                        // Default: if product is NG but no component list specified, assume all components in NG are defective
-                        compNgQty = totalCompInNg;
-                    }
-                    
-                    let compSalvaged = totalCompInNg - compNgQty;
-                    if (compSalvaged < 0) compSalvaged = 0;
+            if (ngDisposalResult?.disposalId) {
+                await connection.execute(
+                    'UPDATE production_outputs SET ng_disposal_id = ? WHERE id = ?',
+                    [ngDisposalResult.disposalId, outputId]
+                );
+            }
+        }
 
-                    // Komponen NG dikembalikan ke Gudang Matkom (warehouse 1)
-                    if (compNgQty > 0) {
-                        await addStock(connection, item.productId, 1, compNgQty);
-                        await connection.execute(
-                            `INSERT INTO crusher_logs (production_output_id, component_product_id, qty_ng_component, qty_regrind_resin, action, created_at, updated_at)
-                             VALUES (?, ?, ?, 0, 'Returned to MATKOM (NG Component)', NOW(), NOW())`,
-                            [outputId, item.productId, compNgQty]
-                        );
+        // 6b. Record component NG inside PROD (WH 2, condition='NG') and request additional material ONLY for shortage
+        for (const info of prodStockSummary) {
+            if (info.isInsertComp && info.ngCoveredByProd > 0) {
+                await stockService.createLinkedNgRecord(connection, {
+                    productId: info.productId,
+                    warehouseId: 2,
+                    qty: info.ngCoveredByProd,
+                    condition: 'NG',
+                    sourceType: 'Production',
+                    sourceId: outputId,
+                    workOrderId: pro.wo_id || null,
+                    actionTaken: 'Returned_To_Vendor',
+                    reason: `Komponen NG di Gudang Produksi (${pro.pro_code || pro_id})`,
+                    notes: notes || `Sisa OK PROD: ${info.remainingOkAfter} ${info.unit}, NG PROD: ${info.ngCoveredByProd} ${info.unit}`,
+                    processedBy: req.user?.name || 'Operator Produksi',
+                    userId: req.user?.id || 1,
+                    addStockToWarehouse: true
+                });
+                await connection.execute(
+                    `INSERT INTO crusher_logs (production_output_id, component_product_id, qty_ng_component, qty_regrind_resin, action, source_type, work_order_id, created_at, updated_at)
+                     VALUES (?, ?, ?, 0, 'Recorded in PROD (NG Component)', 'Production_NG', ?, NOW(), NOW())`,
+                    [outputId, info.productId, info.ngCoveredByProd, pro.wo_id || null]
+                );
+                await connection.execute(
+                    `INSERT INTO vendor_claims (production_output_id, product_id, qty_ng_component, status, created_at, updated_at)
+                     VALUES (?, ?, ?, 'QUARANTINED', NOW(), NOW())`,
+                    [outputId, info.productId, info.ngCoveredByProd]
+                );
+            }
 
-                        // Insert into vendor_claims (Quarantine log)
-                        await connection.execute(
-                            `INSERT INTO vendor_claims (production_output_id, product_id, qty_ng_component, status, created_at, updated_at)
-                             VALUES (?, ?, ?, 'QUARANTINED', NOW(), NOW())`,
-                            [outputId, item.productId, compNgQty]
-                        );
-
-                        // Insert into material_issuance_replacements (Kirim Ulang Request)
-                        if (pro.wo_id) {
-                            await connection.execute(
-                                `INSERT INTO material_issuance_replacements (wo_id, production_output_id, product_id, qty_requested, status, created_at, updated_at)
-                                 VALUES (?, ?, ?, ?, 'PENDING_QC', NOW(), NOW())`,
-                                [pro.wo_id, outputId, item.productId, compNgQty]
-                            );
-                        }
-                    }
-
-                    // Komponen yang selamat (OK) tetap berada di Produksi (kembalikan ke stok Produksi)
-                    if (compSalvaged > 0) {
-                        await addStock(connection, item.productId, 2, compSalvaged);
-                    }
-                }
+            if (info.shortageQty > 0 && pro.wo_id) {
+                await connection.execute(
+                    `INSERT INTO material_issuance_replacements (wo_id, production_output_id, product_id, qty_requested, status, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, 'PENDING_QC', NOW(), NOW())`,
+                    [pro.wo_id, outputId, info.productId, info.shortageQty]
+                );
+                additionalMaterialRequests.push({
+                    product_id: info.productId,
+                    product_code: info.productCode,
+                    qty_requested: info.shortageQty,
+                    unit: info.unit
+                });
             }
         }
 
@@ -980,10 +1228,34 @@ exports.receiveProductionOutput = async (req, res) => {
         );
 
         await connection.commit();
+
+        const compSummaries = prodStockSummary
+            .filter(s => s.isInsertComp)
+            .map(s => `${s.productCode}: Sisa OK PROD ${s.remainingOkAfter} ${s.unit}, NG PROD ${s.ngCoveredByProd} ${s.unit}${s.shortageQty > 0 ? `, Minta Tambahan ${s.shortageQty} ${s.unit}` : ''}`);
+        const extraReqText = additionalMaterialRequests.length > 0
+            ? ` Kekurangan melebihi sisa PROD, otomatis diajukan permintaan material tambahan: ${additionalMaterialRequests.map(r => `${r.product_code} (${r.qty_requested} ${r.unit})`).join(', ')}.`
+            : '';
+
+        let finalMessage = ngDisposalResult
+            ? `Realisasi hasil produksi tersimpan. ${qtyNg} pcs NG tercatat ke Stock NG Gudang Produksi (${ngDisposalResult.referenceNo}).`
+            : 'Realisasi hasil produksi berhasil disimpan.';
+        if (qcTransferRef) {
+            finalMessage += ` ${qtyOk} pcs OK otomatis masuk antrean Penerimaan Produksi QC (${qcTransferRef}, In_Transit) untuk verifikasi terima sebelum Check Sheet Mutu.`;
+        }
+        if (compSummaries.length > 0) {
+            finalMessage += ` [${compSummaries.join(' | ')}]`;
+        }
+        finalMessage += extraReqText;
+
         return res.status(201).json({
             success: true,
-            message: 'Production realization output received successfully',
-            output_id: outputId.toString()
+            message: finalMessage,
+            output_id: outputId.toString(),
+            qc_transfer_id: qcTransferId,
+            qc_transfer_ref: qcTransferRef,
+            ng_disposal: ngDisposalResult,
+            prod_stock_summary: prodStockSummary,
+            additional_material_requests: additionalMaterialRequests
         });
 
     } catch (error) {
@@ -1055,8 +1327,8 @@ exports.receiveAssemblyOutput = async (req, res) => {
             [bomId]
         );
 
-        // Find the WIP item in the BOM (this is what the operator is assembling components onto)
-        const wipItem = bomItems.find(item => item.item_type === 'WIP');
+        // Find the WIP item in the BOM (matching both 'WIP' and 'Work in Progress')
+        const wipItem = bomItems.find(item => isWipItemType(item.item_type));
         if (!wipItem) {
             return res.status(400).json({ message: 'BOM does not contain a WIP item. Cannot perform assembly check.' });
         }
@@ -1086,9 +1358,9 @@ exports.receiveAssemblyOutput = async (req, res) => {
 
         // 4. Record assembly output as SFG_PENDING_QC
         const [result] = await connection.execute(
-            `INSERT INTO production_outputs (pro_id, qty_ok, qty_ng, status, created_at, updated_at)
-             VALUES (?, ?, ?, 'SFG_PENDING_QC', NOW(), NOW())`,
-            [pro_id, qtyOk, qtyNg]
+            `INSERT INTO production_outputs (pro_id, wip_product_id, sfg_product_id, qty_ok, qty_ng, status, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, 'SFG_PENDING_QC', NOW(), NOW())`,
+            [pro_id, wipProductId, targetProductId, qtyOk, qtyNg]
         );
         const outputId = result.insertId;
 
@@ -1097,38 +1369,24 @@ exports.receiveAssemblyOutput = async (req, res) => {
             await addStock(connection, targetProductId, 2, qtyOk);
         }
 
-        // 6. Handle Assembly NG:
-        // WIP part is crushed -> resin returned to Matkom
-        // Components are salvaged -> remain in Produksi
+        // 6. Handle Assembly NG: record into Stock NG + ng_disposals and salvage OK components
         if (qtyNg > 0) {
-            // Find the resin sub-item under the WIP in BOM
-            const wipInputs = bomItems.filter(item => item.parent_item_id === wipItem.id);
-            let resinItem = null;
-            for (const item of wipInputs) {
-                const [pRows] = await connection.execute('SELECT id, product_unit FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
-                if (pRows.length === 0) continue;
-                const inputProductId = pRows[0].id;
-                const unit = pRows[0].product_unit || '';
-                
-                if (item.item_type === 'RAW' && (unit.toLowerCase() === 'kg' || unit.toLowerCase() === 'g' || item.product_code.startsWith('EPPP'))) {
-                    resinItem = {
-                        productId: inputProductId,
-                        qtyPerWip: Number(item.qty) / bomQty
-                    };
-                    break;
-                }
-            }
-
-            if (resinItem) {
-                const resinReturnedQty = qtyNg * resinItem.qtyPerWip;
-                // Add resin back to Gudang Matkom
-                await addStock(connection, resinItem.productId, 1, resinReturnedQty);
-                // Log to crusher_logs
-                await connection.execute(
-                    `INSERT INTO crusher_logs (production_output_id, component_product_id, qty_ng_component, qty_regrind_resin, action, created_at, updated_at)
-                     VALUES (?, ?, 0, ?, 'Crushed and Returned to Matkom', NOW(), NOW())`,
-                    [outputId, resinItem.productId, resinReturnedQty]
-                );
+            const ngRes = await stockService.createLinkedNgRecord(connection, {
+                productId: wipProductId || targetProductId,
+                warehouseId: 2,
+                qty: qtyNg,
+                condition: 'NG',
+                sourceType: 'Production',
+                sourceId: outputId,
+                workOrderId: pro.wo_id || null,
+                actionTaken: 'Sent_To_Crusher',
+                reason: `NG Perakitan / Assembly PrO ${pro.pro_code || pro_id}`,
+                processedBy: req.user?.name || 'Operator Assembly',
+                userId: req.user?.id || 1,
+                addStockToWarehouse: true
+            });
+            if (ngRes?.disposalId) {
+                await connection.execute('UPDATE production_outputs SET ng_disposal_id = ? WHERE id = ?', [ngRes.disposalId, outputId]);
             }
 
             // Salvage the components used in the assembly NG cycles and return them to Gudang Produksi (warehouse_id = 2)
@@ -1193,75 +1451,63 @@ exports.repairOutputSubmit = async (req, res) => {
         
         const pro = proRows[0];
         const fgCode = pro.pro_product_code || pro.wo_product_code;
-        const targetProductId = pro.product_id || pro.parent_product_id;
+        const targetProductId = prodOutput.wip_product_id || pro.product_id || pro.parent_product_id;
+        const sfgProductId = prodOutput.sfg_product_id || targetProductId;
 
-        // 1. Handle Repaired OK items
+        // 1. Handle Repaired OK items (move Hold -> OK on target/SFG in Produksi warehouse 2)
         if (qtyOk > 0) {
-            // Add OK items back to SFG stock in Produksi (warehouse 2)
-            await addStock(connection, targetProductId, 2, qtyOk);
+            const [holdRows] = await connection.execute(
+                `SELECT COALESCE(SUM(qty_stock), 0) as hold_qty FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = 2 AND COALESCE(stock_condition, 'OK') = 'Hold'`,
+                [targetProductId]
+            );
+            const holdAvail = Number(holdRows[0]?.hold_qty || 0);
+            if (holdAvail > 0) {
+                await deductStock(connection, targetProductId, 2, Math.min(holdAvail, qtyOk), null, 'Hold');
+            }
+            await addStock(connection, sfgProductId, 2, qtyOk);
         }
 
-        // 2. Handle Repaired NG items (Scrap / Crusher)
+        // 2. Handle Repaired NG items (unrepairable -> move Hold -> NG in Produksi & create/update ng_disposals)
         if (qtyNg > 0) {
-            const [bomRows] = await connection.execute(
-                'SELECT id, finished_good_qty FROM boms WHERE finished_good_code = ? AND status = "Aktif" LIMIT 1',
-                [fgCode]
+            const [holdRows] = await connection.execute(
+                `SELECT COALESCE(SUM(qty_stock), 0) as hold_qty FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = 2 AND COALESCE(stock_condition, 'OK') = 'Hold'`,
+                [targetProductId]
             );
-            if (bomRows.length > 0) {
-                const bomId = bomRows[0].id;
-                const bomQty = Number(bomRows[0].finished_good_qty || 1);
-                
-                const [bomItems] = await connection.execute(
-                    'SELECT * FROM bom_items WHERE bom_id = ?',
-                    [bomId]
-                );
+            const holdAvail = Number(holdRows[0]?.hold_qty || 0);
+            if (holdAvail > 0) {
+                await deductStock(connection, targetProductId, 2, Math.min(holdAvail, qtyNg), null, 'Hold');
+            }
 
-                const wipItem = bomItems.find(item => item.item_type === 'WIP');
-                const componentItems = bomItems.filter(item => item.parent_item_id === null && item.product_code !== wipItem?.product_code && item.product_code !== fgCode);
-
-                // Salvage components -> return to Produksi (warehouse 2)
-                for (const item of componentItems) {
-                    const [pRows] = await connection.execute('SELECT id FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
-                    if (pRows.length === 0) continue;
-                    const compProductId = pRows[0].id;
-                    const compQtySalvaged = qtyNg * Number(item.qty) / bomQty;
-
-                    await addStock(connection, compProductId, 2, compQtySalvaged);
-                }
-
-                // Crush WIP part -> return resin to Matkom (warehouse 1)
-                if (wipItem) {
-                    const wipInputs = bomItems.filter(item => item.parent_item_id === wipItem.id);
-                    let resinItem = null;
-                    for (const item of wipInputs) {
-                        const [pRows] = await connection.execute('SELECT id, product_unit FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
-                        if (pRows.length === 0) continue;
-                        const inputProductId = pRows[0].id;
-                        const unit = pRows[0].product_unit || '';
-                        
-                        if (item.item_type === 'RAW' && (unit.toLowerCase() === 'kg' || unit.toLowerCase() === 'g' || item.product_code.startsWith('EPPP'))) {
-                            resinItem = {
-                                productId: inputProductId,
-                                qtyPerWip: Number(item.qty) / bomQty
-                            };
-                            break;
-                        }
-                    }
-
-                    if (resinItem) {
-                        const resinReturnedQty = qtyNg * resinItem.qtyPerWip;
-                        await addStock(connection, resinItem.productId, 1, resinReturnedQty);
-                        await connection.execute(
-                            `INSERT INTO crusher_logs (production_output_id, component_product_id, qty_ng_component, qty_regrind_resin, action, created_at, updated_at)
-                             VALUES (?, ?, 0, ?, 'Crushed and Returned to Matkom (After Repair)', NOW(), NOW())`,
-                            [production_output_id, resinItem.productId, resinReturnedQty]
-                        );
-                    }
-                }
+            const ngRes = await stockService.createLinkedNgRecord(connection, {
+                productId: targetProductId,
+                warehouseId: 2,
+                qty: qtyNg,
+                condition: 'NG',
+                sourceType: 'QC_Gate',
+                sourceId: production_output_id,
+                workOrderId: pro.wo_id || null,
+                actionTaken: 'Sent_To_Crusher',
+                reason: `Gagal Repair (PrO ${pro.pro_code || prodOutput.pro_id})`,
+                processedBy: req.user?.name || 'Operator Repair',
+                userId: req.user?.id || 1,
+                addStockToWarehouse: true
+            });
+            if (ngRes?.disposalId) {
+                await connection.execute('UPDATE production_outputs SET ng_disposal_id = ? WHERE id = ?', [ngRes.disposalId, production_output_id]);
             }
         }
 
-        // Update status of production output back to SFG_PENDING_QC so QC can check again
+        // If there was a linked Rework ng_disposal and all qtyOk repaired OK, mark it Completed
+        if (prodOutput.ng_disposal_id && qtyOk > 0 && qtyNg === 0) {
+            await connection.execute(
+                `UPDATE ng_disposals SET status = 'Completed', updated_at = NOW() WHERE id = ? AND action_taken = 'Rework'`,
+                [prodOutput.ng_disposal_id]
+            );
+        }
+
+        // Update status of production output back to SFG_PENDING_QC so QC can verify repaired batch
         await connection.execute(
             `UPDATE production_outputs 
              SET status = 'SFG_PENDING_QC', qty_ok = ?, qty_ng = ?, updated_at = NOW() 
@@ -1292,7 +1538,19 @@ exports.qcVerification = async (req, res) => {
     try {
         await connection.beginTransaction();
         const { id } = req.params; // production_output_id
-        const { status, qty_ok, qty_ng, ng_type, notes } = req.body;
+        const {
+            status,
+            qty_ok,
+            qty_ng,
+            qc_ng_qty,
+            ng_type,
+            notes,
+            sfg_product_id,
+            ng_action,
+            auto_crush = false,
+            regrind_product_id = null,
+            qty_regrind_resin = 0
+        } = req.body;
 
         if (!status || !['Verified_QC', 'NG_REPAIRABLE', 'NG_SCRAP'].includes(status)) {
             return res.status(400).json({ message: 'Valid status (Verified_QC, NG_REPAIRABLE, NG_SCRAP) is required' });
@@ -1305,8 +1563,8 @@ exports.qcVerification = async (req, res) => {
         }
         const prodOutput = poRows[0];
 
-        if (prodOutput.status !== 'SFG_PENDING_QC' && prodOutput.status !== 'WIP') {
-            return res.status(400).json({ message: 'Only production outputs with WIP or SFG_PENDING_QC status can be verified' });
+        if (!['SFG_PENDING_QC', 'WIP', 'WIP_RECEIVED_QC'].includes(prodOutput.status)) {
+            return res.status(400).json({ message: 'Only production outputs with WIP_RECEIVED_QC, WIP, or SFG_PENDING_QC status can be verified' });
         }
 
         // Fetch PrO & BOM details
@@ -1320,150 +1578,215 @@ exports.qcVerification = async (req, res) => {
         
         const pro = proRows[0];
         const fgCode = pro.pro_product_code || pro.wo_product_code;
-        const targetProductId = pro.product_id || pro.parent_product_id;
+        const wipProductId = Number(prodOutput.wip_product_id || pro.product_id || pro.parent_product_id);
+        const sfgProductId = Number(sfg_product_id || prodOutput.sfg_product_id || wipProductId);
 
         const oldQtyOk = Number(prodOutput.qty_ok || 0);
         const oldQtyNg = Number(prodOutput.qty_ng || 0);
 
-        const newQtyOk = qty_ok !== undefined ? Number(qty_ok) : oldQtyOk;
-        const newQtyNg = qty_ng !== undefined ? Number(qty_ng) : oldQtyNg;
+        const newQtyOk = qty_ok !== undefined ? Math.max(0, Number(qty_ok)) : oldQtyOk;
+        // qc_ng_qty explicitly states NEW NG found at QC Gate; otherwise compute delta against oldQtyNg (or oldQtyOk-newQtyOk)
+        let qcNgFound = 0;
+        if (qc_ng_qty !== undefined) {
+            qcNgFound = Math.max(0, Number(qc_ng_qty));
+        } else if (qty_ng !== undefined) {
+            const parsedNg = Math.max(0, Number(qty_ng));
+            if (oldQtyNg > 0 && parsedNg === oldQtyNg && newQtyOk < oldQtyOk && status !== 'Verified_QC') {
+                qcNgFound = Math.max(0, oldQtyOk - newQtyOk);
+            } else {
+                qcNgFound = Math.max(0, parsedNg - oldQtyNg);
+            }
+        } else if (status !== 'Verified_QC' && newQtyOk < oldQtyOk) {
+            qcNgFound = oldQtyOk - newQtyOk;
+        }
 
-        const diffOk = newQtyOk - oldQtyOk;
-        const remainder = oldQtyOk - (newQtyOk + newQtyNg);
+        const checkedFromOldOk = newQtyOk + qcNgFound;
+        const remainder = Math.max(0, oldQtyOk - checkedFromOldOk);
+        const isWipToSfgConversion = Number(sfgProductId) !== Number(wipProductId);
 
-        // Update database row first with new values
-        await connection.execute(
-            `UPDATE production_outputs 
-             SET qty_ok = ?, qty_ng = ?, ng_type = ?, notes = ?, updated_at = NOW() 
-             WHERE id = ?`,
-            [newQtyOk, newQtyNg, ng_type !== undefined ? ng_type : prodOutput.ng_type, notes !== undefined ? notes : prodOutput.notes, id]
-        );
-
-        // Split batch: if QC verified quantity is less than original pending quantity,
-        // create a new pending output record for the remaining unverified quantity.
+        // 2. If user only verified part of the WIP batch, keep remaining unverified OK batch as WIP/SFG_PENDING_QC
         if (remainder > 0) {
             await connection.execute(
-                `INSERT INTO production_outputs (pro_id, qty_ok, qty_ng, status, created_at, updated_at)
-                 VALUES (?, ?, 0, ?, NOW(), NOW())`,
-                [prodOutput.pro_id, remainder, prodOutput.status]
+                `INSERT INTO production_outputs (pro_id, wip_product_id, qty_ok, qty_ng, status, created_at, updated_at)
+                 VALUES (?, ?, ?, 0, ?, NOW(), NOW())`,
+                [prodOutput.pro_id, wipProductId, remainder, prodOutput.status]
             );
         }
 
-        let finalStatus = status;
+        // 3. Move stock in Gudang QC Gate (WH=7, with fallback to PROD WH=2 for legacy rows)
+        const [qcWhRows] = await connection.execute(
+            "SELECT id FROM warehouses WHERE id = 7 OR UPPER(short_name) = 'QC' OR code = '007' ORDER BY (id = 7) DESC LIMIT 1"
+        );
+        const qcWhId = qcWhRows.length > 0 ? Number(qcWhRows[0].id) : 7;
+        const [qcCheckRows] = await connection.execute(
+            `SELECT COALESCE(SUM(qty_stock), 0) as qty FROM warehouse_stocks
+             WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'`,
+            [wipProductId, qcWhId]
+        );
+        const activeStageWhId = Number(qcCheckRows[0]?.qty || 0) > 0 ? qcWhId : 2;
+        const wipUnitCost = await stockService.resolveProductUnitCost(connection, wipProductId, activeStageWhId);
 
-        if (status === 'Verified_QC') {
-            // Adjust stock in Produksi (warehouse 2) based on diffOk
-            if (diffOk > 0) {
-                await addStock(connection, targetProductId, 2, diffOk);
-            } else if (diffOk < 0) {
-                await deductStock(connection, targetProductId, 2, Math.abs(diffOk));
+        if (isWipToSfgConversion && newQtyOk > 0) {
+            const [wipAvailRows] = await connection.execute(
+                `SELECT COALESCE(SUM(qty_stock), 0) as qty FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'`,
+                [wipProductId, activeStageWhId]
+            );
+            const wipAvail = Number(wipAvailRows[0]?.qty || 0);
+            if (wipAvail >= newQtyOk) {
+                await deductStock(connection, wipProductId, activeStageWhId, newQtyOk);
             }
-            finalStatus = 'Verified_QC';
-        } 
-        else if (status === 'NG_REPAIRABLE') {
-            // Adjust stock in Produksi (warehouse 2) based on diffOk
-            if (diffOk > 0) {
-                await addStock(connection, targetProductId, 2, diffOk);
-            } else if (diffOk < 0) {
-                await deductStock(connection, targetProductId, 2, Math.abs(diffOk));
-            }
-            finalStatus = 'PENDING_REPAIR';
-        } 
-        else if (status === 'NG_SCRAP') {
-            // Adjust stock in Produksi (warehouse 2) based on diffOk
-            if (diffOk > 0) {
-                await addStock(connection, targetProductId, 2, diffOk);
-            } else if (diffOk < 0) {
-                await deductStock(connection, targetProductId, 2, Math.abs(diffOk));
-            }
-
-            // We crush/scrap the additional NG items that were found during this QC check
-            const scrapQty = Math.max(0, -diffOk); // only scrap items that were OK but are now marked as NG/scrap
-            if (scrapQty > 0) {
-                // Fetch BOM items to disassemble components and crush WIP
-                const [bomRows] = await connection.execute(
-                    'SELECT id, finished_good_qty FROM boms WHERE finished_good_code = ? AND status = "Aktif" LIMIT 1',
-                    [fgCode]
-                );
-                if (bomRows.length > 0) {
-                    const bomId = bomRows[0].id;
-                    const bomQty = Number(bomRows[0].finished_good_qty || 1);
-                    
-                    const [bomItems] = await connection.execute(
-                        'SELECT * FROM bom_items WHERE bom_id = ?',
-                        [bomId]
-                    );
-
-                    const wipItem = bomItems.find(item => item.item_type === 'WIP');
-                    const componentItems = bomItems.filter(item => item.parent_item_id === null && item.product_code !== wipItem?.product_code && item.product_code !== fgCode);
-
-                    // 1. Salvage Components -> Return to Gudang Produksi (warehouse 2) for reuse
-                    for (const item of componentItems) {
-                        const [pRows] = await connection.execute('SELECT id FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
-                        if (pRows.length === 0) continue;
-                        const compProductId = pRows[0].id;
-                        const compQtySalvaged = scrapQty * Number(item.qty) / bomQty;
-
-                        await addStock(connection, compProductId, 2, compQtySalvaged);
-                    }
-
-                    // 2. Crush WIP part -> Return resin back to Gudang Matkom (warehouse 1)
-                    if (wipItem) {
-                        const wipInputs = bomItems.filter(item => item.parent_item_id === wipItem.id);
-                        let resinItem = null;
-                        for (const item of wipInputs) {
-                            const [pRows] = await connection.execute('SELECT id, product_unit FROM products WHERE product_code = ? LIMIT 1', [item.product_code]);
-                            if (pRows.length === 0) continue;
-                            const inputProductId = pRows[0].id;
-                            const unit = pRows[0].product_unit || '';
-                            
-                            if (item.item_type === 'RAW' && (unit.toLowerCase() === 'kg' || unit.toLowerCase() === 'g' || item.product_code.startsWith('EPPP'))) {
-                                resinItem = {
-                                    productId: inputProductId,
-                                    qtyPerWip: Number(item.qty) / bomQty
-                                };
-                                break;
-                            }
-                        }
-
-                        if (resinItem) {
-                            const resinReturnedQty = scrapQty * resinItem.qtyPerWip;
-                            await addStock(connection, resinItem.productId, 1, resinReturnedQty);
-                            await connection.execute(
-                                `INSERT INTO crusher_logs (production_output_id, component_product_id, qty_ng_component, qty_regrind_resin, action, created_at, updated_at)
-                                 VALUES (?, ?, 0, ?, 'Crushed and Returned to Matkom (QC Scrap)', NOW(), NOW())`,
-                                [id, resinItem.productId, resinReturnedQty]
-                            );
-                        }
-                    }
-                }
-            }
-            finalStatus = 'Rejected';
+            await addStock(connection, sfgProductId, qcWhId, newQtyOk, wipUnitCost);
         }
 
-        // Update production output status
-        await connection.execute(
-            `UPDATE production_outputs SET status = ?, updated_at = NOW() WHERE id = ?`,
-            [finalStatus, id]
-        );
+        if (qcNgFound > 0) {
+            const [wipAvailRows] = await connection.execute(
+                `SELECT COALESCE(SUM(qty_stock), 0) as qty FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'`,
+                [wipProductId, activeStageWhId]
+            );
+            const wipAvail = Number(wipAvailRows[0]?.qty || 0);
+            if (wipAvail > 0) {
+                await deductStock(connection, wipProductId, activeStageWhId, Math.min(wipAvail, qcNgFound));
+            }
+        }
 
-        if (finalStatus === 'PENDING_REPAIR') {
+        // 4. Record linked NG into warehouse_stocks (NG/Hold) + ng_disposals (+ optional immediate Crusher)
+        const effectiveNgAction = ng_action || (status === 'NG_REPAIRABLE' ? 'Rework' : 'Sent_To_Crusher');
+        const ngStockCond = (status === 'NG_REPAIRABLE' || effectiveNgAction === 'Rework') ? 'Hold' : 'NG';
+        const ngRowStatus = (status === 'NG_REPAIRABLE' || effectiveNgAction === 'Rework') ? 'PENDING_REPAIR' : 'Rejected';
+
+        let ngDisposalResult = null;
+        let finalStatus = newQtyOk > 0 ? 'Verified_QC' : ngRowStatus;
+
+        if (newQtyOk > 0 && qcNgFound > 0) {
+            // Split batch cleanly: original row holds Verified_QC (SFG OK), new child row holds the QC Gate NG batch
+            await connection.execute(
+                `UPDATE production_outputs
+                 SET wip_product_id = ?, sfg_product_id = ?, qty_ok = ?, qty_ng = ?, status = 'Verified_QC',
+                     notes = ?, updated_at = NOW()
+                 WHERE id = ?`,
+                [
+                    wipProductId,
+                    sfgProductId,
+                    newQtyOk,
+                    oldQtyNg,
+                    notes !== undefined ? notes : prodOutput.notes,
+                    id
+                ]
+            );
+
+            const [ngChildRes] = await connection.execute(
+                `INSERT INTO production_outputs
+                 (pro_id, wip_product_id, sfg_product_id, qty_ok, qty_ng, ng_type, notes, status, created_at, updated_at)
+                 VALUES (?, ?, ?, 0, ?, ?, ?, ?, NOW(), NOW())`,
+                [
+                    prodOutput.pro_id,
+                    wipProductId,
+                    sfgProductId,
+                    qcNgFound,
+                    ng_type || null,
+                    notes || `Temuan NG saat QC Gate WIP -> SFG (Batch Induk #${id})`,
+                    ngRowStatus
+                ]
+            );
+            const ngChildOutputId = ngChildRes.insertId;
+
+            ngDisposalResult = await stockService.createLinkedNgRecord(connection, {
+                productId: wipProductId,
+                warehouseId: qcWhId,
+                qty: qcNgFound,
+                condition: ngStockCond,
+                sourceType: 'QC_Gate',
+                sourceId: ngChildOutputId,
+                workOrderId: pro.wo_id || null,
+                actionTaken: effectiveNgAction,
+                reason: ng_type || 'NG Cek QC Gate (WIP -> SFG)',
+                notes: notes || `QC Gate Batch #${id} → #${ngChildOutputId}`,
+                processedBy: req.user?.name || 'QC Inspector',
+                userId: req.user?.id || 1,
+                addStockToWarehouse: true,
+                autoCrush: Boolean(auto_crush && effectiveNgAction === 'Sent_To_Crusher' && regrind_product_id && Number(qty_regrind_resin || 0) > 0),
+                regrindProductId: regrind_product_id ? Number(regrind_product_id) : null,
+                qtyRegrindResin: Number(qty_regrind_resin || 0)
+            });
+
+            if (ngDisposalResult?.disposalId) {
+                await connection.execute(
+                    'UPDATE production_outputs SET ng_disposal_id = ? WHERE id = ?',
+                    [ngDisposalResult.disposalId, ngChildOutputId]
+                );
+            }
+            finalStatus = 'Verified_QC';
+        } else {
+            // Entire inspected qty is either OK (Verified_QC) or NG (PENDING_REPAIR / Rejected)
+            await connection.execute(
+                `UPDATE production_outputs
+                 SET wip_product_id = ?, sfg_product_id = ?, qty_ok = ?, qty_ng = ?, ng_type = ?, notes = ?, status = ?, updated_at = NOW()
+                 WHERE id = ?`,
+                [
+                    wipProductId,
+                    sfgProductId,
+                    newQtyOk,
+                    oldQtyNg + qcNgFound,
+                    ng_type !== undefined ? ng_type : prodOutput.ng_type,
+                    notes !== undefined ? notes : prodOutput.notes,
+                    finalStatus,
+                    id
+                ]
+            );
+
+            if (qcNgFound > 0) {
+                ngDisposalResult = await stockService.createLinkedNgRecord(connection, {
+                    productId: wipProductId,
+                    warehouseId: qcWhId,
+                    qty: qcNgFound,
+                    condition: ngStockCond,
+                    sourceType: 'QC_Gate',
+                    sourceId: Number(id),
+                    workOrderId: pro.wo_id || null,
+                    actionTaken: effectiveNgAction,
+                    reason: ng_type || 'NG Cek QC Gate (WIP -> SFG)',
+                    notes: notes || `QC Gate Batch #${id}`,
+                    processedBy: req.user?.name || 'QC Inspector',
+                    userId: req.user?.id || 1,
+                    addStockToWarehouse: true,
+                    autoCrush: Boolean(auto_crush && effectiveNgAction === 'Sent_To_Crusher' && regrind_product_id && Number(qty_regrind_resin || 0) > 0),
+                    regrindProductId: regrind_product_id ? Number(regrind_product_id) : null,
+                    qtyRegrindResin: Number(qty_regrind_resin || 0)
+                });
+                if (ngDisposalResult?.disposalId) {
+                    await connection.execute(
+                        'UPDATE production_outputs SET ng_disposal_id = ? WHERE id = ?',
+                        [ngDisposalResult.disposalId, id]
+                    );
+                }
+            }
+        }
+
+        if (finalStatus === 'PENDING_REPAIR' || (newQtyOk === 0 && ngRowStatus === 'PENDING_REPAIR')) {
             await connection.execute(
                 `UPDATE planning_produksi SET status = 'Menunggu Perbaikan', updated_at = NOW() WHERE id = ?`,
                 [prodOutput.pro_id]
             );
         }
 
-        // Update planning_produksi actual_qty if OK qty has changed
-        if (diffOk !== 0) {
+        const diffOkFromOriginal = newQtyOk - oldQtyOk;
+        if (diffOkFromOriginal !== 0) {
             await connection.execute(
-                `UPDATE planning_produksi SET actual_qty = actual_qty + ?, updated_at = NOW() WHERE id = ?`,
-                [diffOk, prodOutput.pro_id]
+                `UPDATE planning_produksi SET actual_qty = GREATEST(0, actual_qty + ?), updated_at = NOW() WHERE id = ?`,
+                [diffOkFromOriginal, prodOutput.pro_id]
             );
         }
 
         await connection.commit();
-        return res.json({ success: true, message: `QC Verification completed successfully with status: ${finalStatus}` });
+        return res.json({
+            success: true,
+            message: ngDisposalResult
+                ? `Verifikasi QC Gate berhasil (${newQtyOk} OK${isWipToSfgConversion ? ' → SFG' : ''}, ${qcNgFound} NG tercatat: ${ngDisposalResult.referenceNo}).`
+                : `QC Verification completed successfully with status: ${finalStatus}`,
+            ng_disposal: ngDisposalResult
+        });
 
     } catch (error) {
         await connection.rollback();
@@ -1554,7 +1877,7 @@ exports.receiveFinishedGoods = async (req, res) => {
             return res.status(404).json({ message: 'Associated Planning Produksi not found' });
         }
         
-        const productId = proRows[0].product_id || proRows[0].parent_product_id;
+        const productId = prodOutput.sfg_product_id || proRows[0].product_id || proRows[0].parent_product_id;
         const finishedGoodCode = proRows[0].pro_product_code || proRows[0].wo_product_code;
 
         if (!productId) {
@@ -1571,40 +1894,28 @@ exports.receiveFinishedGoods = async (req, res) => {
         );
         if (whfgRows.length > 0) whfgId = whfgRows[0].id;
 
-        // Deduct SFG stock from Gudang Produksi (warehouse_id = 2)
-        await deductStock(connection, productId, 2, qtyReceived);
-
-        // Increase global product quantity
-        await connection.execute(
-            `UPDATE products SET product_quantity = product_quantity + ? WHERE id = ?`,
-            [qtyReceived, productId]
+        // Deduct SFG/FG stock from Gudang QC Gate (WH=7, fallback to legacy PROD WH=2) and add to WHFG
+        const [qcWhRows] = await connection.execute(
+            "SELECT id FROM warehouses WHERE id = 7 OR UPPER(short_name) = 'QC' OR code = '007' ORDER BY (id = 7) DESC LIMIT 1"
         );
-
-        // Update warehouse stocks for WHFG
-        const [stockRows] = await connection.execute(
-            `SELECT id, qty_stock, hpp FROM warehouse_stocks 
-             WHERE product_id = ? AND warehouse_id = ? AND supplier_id IS NULL`,
-            [productId, whfgId]
+        const qcWhId = qcWhRows.length > 0 ? Number(qcWhRows[0].id) : 7;
+        const [qcAvailRows] = await connection.execute(
+            `SELECT COALESCE(SUM(qty_stock), 0) as qty FROM warehouse_stocks
+             WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'`,
+            [productId, qcWhId]
         );
+        const sourceWhId = Number(qcAvailRows[0]?.qty || 0) >= qtyReceived ? qcWhId : 2;
+        await deductStock(connection, productId, sourceWhId, qtyReceived);
+        await addStock(connection, productId, whfgId, qtyReceived, unitCost);
 
-        if (stockRows.length > 0) {
-            const qtyOld = Number(stockRows[0].qty_stock || 0);
-            const hppOld = Number(stockRows[0].hpp || 0);
-            let hppNew = hppOld;
-            if (qtyOld + qtyReceived > 0) {
-                hppNew = (qtyOld * hppOld + qtyReceived * unitCost) / (qtyOld + qtyReceived);
-            }
-            await connection.execute(
-                `UPDATE warehouse_stocks SET qty_stock = qty_stock + ?, hpp = ?, updated_at = NOW() WHERE id = ?`,
-                [qtyReceived, hppNew, stockRows[0].id]
-            );
-        } else {
-            await connection.execute(
-                `INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, hpp, created_at, updated_at)
-                 VALUES (?, ?, NULL, ?, ?, NOW(), NOW())`,
-                [productId, whfgId, qtyReceived, unitCost]
-            );
-        }
+        // Post GL journal for WIP/SFG -> WHFG inventory transfer when unitCost > 0
+        await stockService.postWipToFgJournal(connection, {
+            outputId: id,
+            referenceNo: `OUT-${id}`,
+            totalValue: Number(qtyReceived) * Number(unitCost || 0),
+            description: `Penerimaan Barang Jadi ke WHFG dari Output #${id} (${qtyReceived} Pcs)`,
+            userId: req.user?.id || 1
+        });
 
         // Update production output status to Received_FG and save actual received quantity
         await connection.execute(
@@ -2173,54 +2484,15 @@ exports.completeClaimInvestigation = async (req, res) => {
             return res.status(400).json({ message: 'Belum ada data sortir item. Lakukan sortir terlebih dahulu.' });
         }
 
-        // Helper function for stock adjustment
+        // Helper function for stock adjustment via unified stockService
         const adjustStock = async (productId, warehouseId, qty, condition = 'OK', supplierId = null) => {
-            const qtyVal = Number(qty);
-            if (qtyVal === 0) return;
-
-            let wsQuery = 'SELECT id, qty_stock FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ? AND stock_condition = ?';
-            let wsParams = [productId, warehouseId, condition];
-            if (supplierId !== null) {
-                wsQuery += ' AND supplier_id = ?';
-                wsParams.push(supplierId);
-            } else {
-                wsQuery += ' AND (supplier_id IS NULL OR supplier_id = 0)';
-            }
-
-            const [wsRows] = await connection.execute(wsQuery, wsParams);
-            if (wsRows.length > 0) {
-                await connection.execute(
-                    'UPDATE warehouse_stocks SET qty_stock = GREATEST(0, qty_stock + ?), updated_at = NOW() WHERE id = ?',
-                    [qtyVal, wsRows[0].id]
-                );
-            } else if (qtyVal > 0) {
-                await connection.execute(
-                    'INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, stock_condition, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
-                    [productId, warehouseId, supplierId, Math.max(0, qtyVal), condition]
-                );
-            }
-
-            // Update product_locations
-            const [locRows] = await connection.execute(
-                'SELECT id, stock FROM product_locations WHERE product_id = ? AND warehouse_id = ?',
-                [productId, warehouseId]
-            );
-            if (locRows.length > 0) {
-                await connection.execute(
-                    'UPDATE product_locations SET stock = GREATEST(0, stock + ?), updated_at = NOW() WHERE id = ?',
-                    [qtyVal, locRows[0].id]
-                );
-            } else if (qtyVal > 0) {
-                await connection.execute(
-                    'INSERT INTO product_locations (product_id, warehouse_id, aisle, stock, created_at, updated_at) VALUES (?, ?, "A1", ?, NOW(), NOW())',
-                    [productId, warehouseId, Math.max(0, qtyVal)]
-                );
-            }
-
-            await connection.execute(
-                'UPDATE products SET product_quantity = (SELECT COALESCE(SUM(qty_stock), 0) FROM warehouse_stocks WHERE product_id = ?), updated_at = NOW() WHERE id = ?',
-                [productId, productId]
-            );
+            await stockService.adjustWarehouseStock(connection, {
+                productId,
+                warehouseId,
+                qty,
+                condition,
+                supplierId
+            });
         };
 
         // Process each item
@@ -2234,15 +2506,45 @@ exports.completeClaimInvestigation = async (req, res) => {
                 await adjustStock(item.product_id, destWarehouse, item.qty_ok, 'OK');
             }
 
-            // NG items: process based on ng_action
+            // NG items: process based on ng_action (NG Total -> Crusher/Disposal vs Repair -> PROD Hold)
             if (item.qty_ng > 0 && item.ng_action) {
+                const ngActionLower = String(item.ng_action).toLowerCase();
                 if (item.ng_action === 'Return_To_Stock') {
-                    // Move from quarantine to NG stock in MATKOM
                     await adjustStock(item.product_id, 3, -item.qty_ng, 'Quarantine');
                     await adjustStock(item.product_id, 1, item.qty_ng, 'NG');
+                } else if (ngActionLower.includes('rework') || ngActionLower.includes('repair')) {
+                    // Dapat di-repair: pindahkan dari WHFG Karantina (3) -> Hold Produksi (2) & buat tiket ng_disposals Rework
+                    await adjustStock(item.product_id, 3, -item.qty_ng, 'Quarantine');
+                    await stockService.createLinkedNgRecord(connection, {
+                        productId: item.product_id,
+                        warehouseId: 2,
+                        qty: item.qty_ng,
+                        condition: 'Hold',
+                        sourceType: 'Customer_Claim',
+                        sourceId: Number(id),
+                        actionTaken: 'Rework',
+                        reason: item.notes || `Repair hasil investigasi Quality Claim ${claimRows[0]?.claim_code || id}`,
+                        processedBy: req.user?.name || 'Quality Control',
+                        userId: req.user?.id || 1,
+                        addStockToWarehouse: true
+                    });
+                } else if (ngActionLower.includes('crusher') || ngActionLower.includes('dispos')) {
+                    const resolvedAction = ngActionLower.includes('dispos') ? 'Disposed' : 'Sent_To_Crusher';
+                    // Pastikan terhubung ke ng_disposals (ambil stok Karantina di WHFG 3 saat diselesaikan)
+                    await stockService.createLinkedNgRecord(connection, {
+                        productId: item.product_id,
+                        warehouseId: 3,
+                        qty: item.qty_ng,
+                        condition: 'Quarantine',
+                        sourceType: 'Customer_Claim',
+                        sourceId: Number(id),
+                        actionTaken: resolvedAction,
+                        reason: item.notes || `NG Total hasil investigasi Quality Claim ${claimRows[0]?.claim_code || id}`,
+                        processedBy: req.user?.name || 'Quality Control',
+                        userId: req.user?.id || 1,
+                        addStockToWarehouse: false
+                    });
                 }
-                // Crusher and Disposal will be handled via the ng-disposals API separately
-                // Just mark the quarantine stock as ready for action
             }
         }
 

@@ -23,6 +23,7 @@ export default function SearchableSelect({
   options,
   value,
   onChange,
+
   placeholder = "Select...",
   label,
   className,
@@ -69,7 +70,7 @@ export default function SearchableSelect({
   };
 
   const selectedOptions = options.filter((opt) => isSelected(opt));
-  
+
   const displayLabel = () => {
     if (selectedOptions.length === 0) return placeholder;
     if (isMulti) {
@@ -88,9 +89,8 @@ export default function SearchableSelect({
           type="button"
           onClick={() => !disabled && setIsOpen(!isOpen)}
           disabled={disabled}
-          className={`w-full text-left px-3 py-2 border border-gray-200 rounded-xl bg-white focus:ring-2 focus:ring-emerald-100 focus:border-emerald-500 outline-none transition-all flex justify-between items-center ${
-            disabled ? "opacity-60 cursor-not-allowed bg-gray-50" : ""
-          }`}
+          className={`w-full text-left px-3 py-2 border border-gray-200 rounded-xl bg-white focus:ring-2 focus:ring-emerald-100 focus:border-emerald-500 outline-none transition-all flex justify-between items-center ${disabled ? "opacity-60 cursor-not-allowed bg-gray-50" : ""
+            }`}
         >
           <span className={`truncate ${selectedOptions.length > 0 ? "text-gray-900" : "text-gray-400"}`}>
             {displayLabel()}
@@ -122,9 +122,9 @@ export default function SearchableSelect({
                         const current = Array.isArray(value) ? [...value] : [];
                         const index = current.findIndex(v => String(v) === String(opt.value));
                         if (index > -1) {
-                            current.splice(index, 1);
+                          current.splice(index, 1);
                         } else {
-                            current.push(opt.value);
+                          current.push(opt.value);
                         }
                         onChange(current);
                       } else {
@@ -133,11 +133,10 @@ export default function SearchableSelect({
                         setSearch("");
                       }
                     }}
-                    className={`w-full text-left px-3 py-2 text-sm hover:bg-gray-50 transition-colors flex items-center justify-between ${
-                      isSelected(opt)
+                    className={`w-full text-left px-3 py-2 text-sm hover:bg-gray-50 transition-colors flex items-center justify-between ${isSelected(opt)
                         ? "bg-emerald-50 text-emerald-700 font-medium"
                         : "text-gray-600"
-                    }`}
+                      }`}
                   >
                     {opt.label}
                     {isSelected(opt) && (

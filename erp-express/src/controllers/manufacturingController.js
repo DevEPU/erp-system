@@ -1,4 +1,30 @@
 const db = require('../config/db');
+const stockService = require('../services/stockService');
+
+const getPrepWarehouseId = async (connection) => {
+    const [rows] = await connection.execute(
+        `SELECT id FROM warehouses WHERE short_name = 'PREP' OR code = '006' ORDER BY id ASC LIMIT 1`
+    );
+    return rows.length > 0 ? Number(rows[0].id) : 6;
+};
+
+const generateMixingReference = async (connection) => {
+    const now = new Date();
+    const year = now.getFullYear().toString().slice(-2);
+    const month = String(now.getMonth() + 1).padStart(2, '0');
+    const prefix = `MIX/MAT-EPU/${year}/${month}/`;
+    const [latest] = await connection.execute(
+        'SELECT reference FROM material_mixing_batches WHERE reference LIKE ? ORDER BY id DESC LIMIT 1',
+        [`MIX/MAT-EPU/${year}/%`]
+    );
+    let sequence = 1;
+    if (latest.length > 0) {
+        const parts = latest[0].reference.split('/');
+        const lastSeq = parseInt(parts[parts.length - 1], 10);
+        if (!isNaN(lastSeq)) sequence = lastSeq + 1;
+    }
+    return `${prefix}${String(sequence).padStart(4, '0')}`;
+};
 
 // Utility for BigInt serialization
 const serialize = (data) => {
@@ -147,10 +173,87 @@ exports.getWorkOrderDetail = async (req, res) => {
 
         // Fetch materials needed (Parent Items Only globally)
         const [materials] = await db.execute(`
-            SELECT wom.*, p.product_name, p.product_code, p.product_unit
+            SELECT wom.*, p.product_name, p.product_code, p.product_unit,
+                   p.std_packaging_qty as product_std_packaging_qty,
+                   p.std_packaging_unit as product_std_packaging_unit
             FROM work_order_materials wom
             JOIN products p ON wom.product_id = p.id
             WHERE wom.work_order_id = ?`, [id]);
+
+        // Aggregate Draft quantities already allocated for this WO (prevents over-requesting shortage)
+        const [draftRows] = await db.execute(`
+            SELECT mid.product_id, COALESCE(SUM(mid.qty_to_issue), 0) as qty_in_draft
+            FROM material_issuances mi
+            JOIN material_issuance_details mid ON mid.issuance_id = mi.id
+            WHERE mi.work_order_id = ? AND mi.status = 'Draft'
+            GROUP BY mid.product_id`, [id]);
+        const draftMap = new Map(draftRows.map(r => [Number(r.product_id), Number(r.qty_in_draft || 0)]));
+
+        // Live OK stocks in Incoming (1), PREP, and PROD (2) for materials in this WO
+        const prepWhId = await getPrepWarehouseId(db);
+        const prodIds = [...new Set(materials.map(m => Number(m.product_id)))];
+        const whStockMap = new Map();
+        if (prodIds.length > 0) {
+            const [wsRows] = await db.query(`
+                SELECT product_id, warehouse_id, COALESCE(SUM(qty_stock), 0) as ok_qty
+                FROM warehouse_stocks
+                WHERE product_id IN (${prodIds.join(',')})
+                  AND warehouse_id IN (1, 2, ${prepWhId})
+                  AND COALESCE(stock_condition, 'OK') = 'OK'
+                GROUP BY product_id, warehouse_id`);
+            for (const w of wsRows) {
+                const key = `${Number(w.product_id)}_${Number(w.warehouse_id)}`;
+                whStockMap.set(key, Number(w.ok_qty || 0));
+            }
+        }
+
+        // Build per-product aggregated summary (handles multi-line BOM duplicates cleanly)
+        const summaryMap = new Map();
+        for (const m of materials) {
+            const pid = Number(m.product_id);
+            const qtyReq = Number(m.qty_required || 0);
+            const qtyIss = Number(m.qty_issued || 0);
+            if (!summaryMap.has(pid)) {
+                summaryMap.set(pid, {
+                    product_id: pid,
+                    product_code: m.product_code,
+                    product_name: m.product_name,
+                    product_unit: m.product_unit || 'PCS',
+                    qty_bom_raw: Number(m.qty_bom_raw ?? qtyReq),
+                    qty_required: qtyReq,
+                    qty_issued: qtyIss,
+                    qty_in_draft: draftMap.get(pid) || 0,
+                    use_std_packaging: !!m.use_std_packaging,
+                    std_packaging_qty: Number(m.std_packaging_qty || m.product_std_packaging_qty || 0),
+                    std_packaging_unit: m.std_packaging_unit || m.product_std_packaging_unit || '',
+                    is_rounded_up: !!m.is_rounded_up,
+                    stock_incoming_ok: whStockMap.get(`${pid}_1`) || 0,
+                    stock_prep_ok: whStockMap.get(`${pid}_${prepWhId}`) || 0,
+                    stock_prod_ok: whStockMap.get(`${pid}_2`) || 0
+                });
+            } else {
+                const existing = summaryMap.get(pid);
+                existing.qty_required = Number((existing.qty_required + qtyReq).toFixed(4));
+                existing.qty_bom_raw = Number((existing.qty_bom_raw + Number(m.qty_bom_raw ?? qtyReq)).toFixed(4));
+                existing.qty_issued = Math.max(existing.qty_issued, qtyIss);
+                existing.use_std_packaging = existing.use_std_packaging || !!m.use_std_packaging;
+                existing.is_rounded_up = existing.is_rounded_up || !!m.is_rounded_up;
+            }
+        }
+        const material_summary = [...summaryMap.values()].map(s => ({
+            ...s,
+            qty_remaining: Math.max(0, Number((s.qty_required - s.qty_issued - s.qty_in_draft).toFixed(4)))
+        }));
+
+        // Enrich raw materials array with draft & remaining too
+        const enrichedMaterials = materials.map(m => {
+            const sum = summaryMap.get(Number(m.product_id));
+            return {
+                ...m,
+                qty_in_draft: sum ? sum.qty_in_draft : 0,
+                qty_remaining: sum ? Math.max(0, Number((sum.qty_required - sum.qty_issued - sum.qty_in_draft).toFixed(4))) : 0
+            };
+        });
 
         // Fetch issuances
         const [issuances] = await db.execute(`
@@ -158,11 +261,17 @@ exports.getWorkOrderDetail = async (req, res) => {
 
         for (let iss of issuances) {
             const [details] = await db.execute(`
-                SELECT mid.*, p.product_name, p.product_code, s.supplier_name
+                SELECT mid.*, p.product_name, p.product_code, p.product_unit,
+                       p.std_packaging_qty as product_std_packaging_qty,
+                       p.std_packaging_unit as product_std_packaging_unit,
+                       wom.qty_bom_raw, wom.use_std_packaging, wom.std_packaging_qty,
+                       wom.std_packaging_unit, wom.is_rounded_up,
+                       s.supplier_name
                 FROM material_issuance_details mid
                 JOIN products p ON mid.product_id = p.id
                 LEFT JOIN suppliers s ON mid.supplier_id = s.id
-                WHERE mid.issuance_id = ?`, [iss.id]);
+                LEFT JOIN work_order_materials wom ON wom.work_order_id = ? AND wom.product_id = mid.product_id
+                WHERE mid.issuance_id = ?`, [id, iss.id]);
             iss.details = details;
         }
 
@@ -178,7 +287,9 @@ exports.getWorkOrderDetail = async (req, res) => {
             success: true,
             data: serialize({
                 ...wo,
-                materials,
+                materials: enrichedMaterials,
+                material_summary,
+                prep_warehouse_id: prepWhId,
                 issuances,
                 pro
             })
@@ -226,10 +337,23 @@ exports.createWorkOrder = async (req, res) => {
 
         if (materials && materials.length > 0) {
             for (const mat of materials) {
+                const useStdPack = mat.use_std_packaging ? 1 : 0;
+                const isRoundedUp = mat.is_rounded_up ? 1 : 0;
+                const qtyBomRaw = mat.qty_bom_raw !== undefined && mat.qty_bom_raw !== null
+                    ? Number(mat.qty_bom_raw)
+                    : Number(mat.qty_required || 0);
+                const stdPackQty = mat.std_packaging_qty !== undefined && mat.std_packaging_qty !== null
+                    ? Number(mat.std_packaging_qty)
+                    : null;
+                const stdPackUnit = mat.std_packaging_unit ? String(mat.std_packaging_unit).trim().toUpperCase() : null;
+
                 await connection.execute(
-                    `INSERT INTO work_order_materials (work_order_id, product_id, qty_required, qty_issued, created_at, updated_at)
-                     VALUES (?, ?, ?, 0, NOW(), NOW())`,
-                    [woId, mat.product_id, mat.qty_required]
+                    `INSERT INTO work_order_materials (
+                        work_order_id, product_id, qty_bom_raw, qty_required, qty_issued,
+                        use_std_packaging, std_packaging_qty, std_packaging_unit, is_rounded_up,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, NOW(), NOW())`,
+                    [woId, mat.product_id, qtyBomRaw, mat.qty_required, useStdPack, stdPackQty, stdPackUnit, isRoundedUp]
                 );
             }
         }
@@ -257,29 +381,99 @@ exports.createMaterialIssuance = async (req, res) => {
     const connection = await db.getConnection();
     try {
         await connection.beginTransaction();
-        const { date, work_order_id, note, details } = req.body;
+        const { date, work_order_id, note, details, destination_warehouse_id } = req.body;
 
-        const reference = await exports.generateIssuanceReference(connection);
+        if (!work_order_id) {
+            await connection.rollback();
+            return res.status(400).json({ success: false, message: 'Work Order wajib dipilih.' });
+        }
 
-        const [issResult] = await connection.execute(
-            `INSERT INTO material_issuances (reference, date, work_order_id, status, note, created_at, updated_at)
-             VALUES (?, ?, ?, 'Draft', ?, NOW(), NOW())`,
-            [reference, date || new Date(), work_order_id, note || '']
+        const validDetails = (Array.isArray(details) ? details : []).filter(d => Number(d.product_id) > 0 && Number(d.qty_to_issue) > 0);
+        if (validDetails.length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ success: false, message: 'Minimal masukkan 1 baris material dengan qty > 0.' });
+        }
+
+        // Enforce shortage-only validation per product_id (supports multi-supplier split rows!)
+        const submittedByProd = new Map();
+        for (const d of validDetails) {
+            const pid = Number(d.product_id);
+            submittedByProd.set(pid, Number(((submittedByProd.get(pid) || 0) + Number(d.qty_to_issue)).toFixed(4)));
+        }
+
+        const [womRows] = await connection.execute(
+            `SELECT wom.product_id, p.product_name, p.product_code, p.product_unit,
+                    SUM(wom.qty_required) as total_required,
+                    MAX(wom.qty_issued) as total_issued
+             FROM work_order_materials wom
+             JOIN products p ON wom.product_id = p.id
+             WHERE wom.work_order_id = ?
+             GROUP BY wom.product_id, p.product_name, p.product_code, p.product_unit`,
+            [work_order_id]
         );
-        const issuanceId = issResult.insertId;
+        const [draftRows] = await connection.execute(
+            `SELECT mid.product_id, COALESCE(SUM(mid.qty_to_issue), 0) as qty_in_draft
+             FROM material_issuances mi
+             JOIN material_issuance_details mid ON mid.issuance_id = mi.id
+             WHERE mi.work_order_id = ? AND mi.status = 'Draft'
+             GROUP BY mid.product_id`,
+            [work_order_id]
+        );
+        const draftMap = new Map(draftRows.map(r => [Number(r.product_id), Number(r.qty_in_draft || 0)]));
+        const womMap = new Map(womRows.map(r => [Number(r.product_id), r]));
 
-        if (details && details.length > 0) {
-            for (const d of details) {
-                await connection.execute(
-                    `INSERT INTO material_issuance_details (issuance_id, product_id, supplier_id, qty_to_issue, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, NOW(), NOW())`,
-                    [issuanceId, d.product_id, d.supplier_id || null, d.qty_to_issue]
-                );
+        for (const [pid, sumQty] of submittedByProd.entries()) {
+            const reqRow = womMap.get(pid);
+            if (!reqRow) continue;
+            const totalReq = Number(reqRow.total_required || 0);
+            const totalIssued = Number(reqRow.total_issued || 0);
+            const totalDraft = draftMap.get(pid) || 0;
+            const remaining = Math.max(0, Number((totalReq - totalIssued - totalDraft).toFixed(4)));
+
+            if (remaining <= 0) {
+                await connection.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: `${reqRow.product_name} (${reqRow.product_code}) sudah terpenuhi seluruhnya untuk WO ini (Kebutuhan: ${totalReq}, Dirilis: ${totalIssued}, Draft: ${totalDraft}).`
+                });
+            }
+            if (sumQty > remaining + 0.0001) {
+                await connection.rollback();
+                return res.status(400).json({
+                    success: false,
+                    message: `Total alokasi ${reqRow.product_name} (${sumQty} ${reqRow.product_unit || ''}) melebihi sisa kekurangan WO (${remaining} ${reqRow.product_unit || ''}). Hanya bisa input sebesar kekurangannya saja.`
+                });
             }
         }
 
+        const reference = await exports.generateIssuanceReference(connection);
+        const destWhId = destination_warehouse_id
+            ? Number(destination_warehouse_id)
+            : await getPrepWarehouseId(connection);
+
+        const [issResult] = await connection.execute(
+            `INSERT INTO material_issuances (reference, date, work_order_id, destination_warehouse_id, status, note, created_at, updated_at)
+             VALUES (?, ?, ?, ?, 'Draft', ?, NOW(), NOW())`,
+            [reference, date || new Date(), work_order_id, destWhId, note || '']
+        );
+        const issuanceId = issResult.insertId;
+
+        for (const d of validDetails) {
+            await connection.execute(
+                `INSERT INTO material_issuance_details (issuance_id, product_id, supplier_id, qty_to_issue, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, NOW(), NOW())`,
+                [issuanceId, Number(d.product_id), d.supplier_id ? Number(d.supplier_id) : null, Number(d.qty_to_issue)]
+            );
+        }
+
         await connection.commit();
-        return res.status(201).json({ success: true, message: 'Material Issuance created as Draft', id: issuanceId, reference });
+        return res.status(201).json({
+            success: true,
+            message: 'Draft permintaan pengeluaran berhasil dibuat (tujuan: MATKOM Preparation / PREP).',
+            id: issuanceId,
+            reference,
+            destination_warehouse_id: destWhId
+        });
     } catch (error) {
         await connection.rollback();
         res.status(500).json({ message: error.message });
@@ -305,6 +499,53 @@ exports.releaseMaterialIssuance = async (req, res) => {
         const [details] = await connection.execute('SELECT * FROM material_issuance_details WHERE issuance_id = ?', [id]);
         if (details.length === 0) throw new Error('Material Issuance has no details/items');
 
+        // Determine destination warehouse: PREP (MATKOM - Preparation) when set, else legacy PROD (2)
+        const prepWhId = await getPrepWarehouseId(connection);
+        const destWhId = issuance.destination_warehouse_id ? Number(issuance.destination_warehouse_id) : 2;
+        const isToPrep = destWhId === prepWhId;
+
+        // Create INCOMING_TO_PREP transfer slip when sending to PREP (2-step CheckSheet receive!)
+        let prepTransferRef = null;
+        let prepTransferId = null;
+        if (isToPrep) {
+            const now = new Date();
+            const year = now.getFullYear().toString().slice(-2);
+            const month = String(now.getMonth() + 1).padStart(2, '0');
+            const prefix = `I2P/MAT-EPU/${year}/${month}/`;
+            const [latest] = await connection.execute(
+                'SELECT reference_no FROM internal_transfers WHERE reference_no LIKE ? ORDER BY id DESC LIMIT 1',
+                [`I2P/MAT-EPU/${year}/%`]
+            );
+            let seq = 1;
+            if (latest.length > 0) {
+                const parts = latest[0].reference_no.split('/');
+                const lastNum = parseInt(parts[parts.length - 1], 10);
+                if (!isNaN(lastNum)) seq = lastNum + 1;
+            }
+            prepTransferRef = `${prefix}${String(seq).padStart(4, '0')}`;
+
+            const [woInfo] = await connection.execute('SELECT reference FROM work_orders WHERE id = ?', [issuance.work_order_id]);
+            const woRef = woInfo[0]?.reference || issuance.reference;
+
+            const [trfRes] = await connection.execute(
+                `INSERT INTO internal_transfers (
+                    reference_no, transfer_type, from_warehouse_id, to_warehouse_id,
+                    source_document_id, source_reference, status, transferred_by,
+                    transfer_date, notes, created_at, updated_at
+                 ) VALUES (?, 'INCOMING_TO_PREP', 1, ?, ?, ?, 'In_Transit', ?, ?, ?, NOW(), NOW())`,
+                [
+                    prepTransferRef,
+                    destWhId,
+                    issuance.work_order_id,
+                    woRef,
+                    req.user?.name || 'Gudang MATKOM Incoming',
+                    now.toISOString().split('T')[0],
+                    issuance.note || `Pengiriman dari MATKOM Incoming ke PREP (${issuance.reference})`
+                ]
+            );
+            prepTransferId = trfRes.insertId;
+        }
+
         // 2. Process each material item
         for (const item of details) {
             // Check if product has mapped suppliers
@@ -320,18 +561,20 @@ exports.releaseMaterialIssuance = async (req, res) => {
 
             const finalSupplierId = isMultiVendor ? item.supplier_id : null;
 
-            // 3. Verify stock in MATKOM (warehouse_id = 1)
+            // 3. Verify OK stock in MATKOM Incoming (warehouse_id = 1)
             let [stockRows] = await connection.execute(
-                `SELECT id, qty_stock, hpp FROM warehouse_stocks 
+                `SELECT id, qty_stock, hpp, supplier_id FROM warehouse_stocks 
                  WHERE product_id = ? AND warehouse_id = 1 
+                 AND COALESCE(stock_condition, 'OK') = 'OK'
                  AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))`,
                 [item.product_id, finalSupplierId, finalSupplierId]
             );
 
-            if (stockRows.length === 0 || Number(stockRows[0].qty_stock || 0) < Number(item.qty_to_issue)) {
+            if (!finalSupplierId && (stockRows.length === 0 || Number(stockRows[0].qty_stock || 0) < Number(item.qty_to_issue))) {
                 const [fallbackRows] = await connection.execute(
-                    `SELECT id, qty_stock, hpp FROM warehouse_stocks 
+                    `SELECT id, qty_stock, hpp, supplier_id FROM warehouse_stocks 
                      WHERE product_id = ? AND warehouse_id = 1 
+                     AND COALESCE(stock_condition, 'OK') = 'OK'
                      ORDER BY (supplier_id IS NULL) ASC, qty_stock DESC LIMIT 1`,
                     [item.product_id]
                 );
@@ -342,55 +585,53 @@ exports.releaseMaterialIssuance = async (req, res) => {
 
             const availableStock = stockRows.length > 0 ? Number(stockRows[0].qty_stock) : 0;
             const hppMatkom = stockRows.length > 0 ? Number(stockRows[0].hpp || 0) : 0;
+            const actualSourceSupplierId = stockRows.length > 0 ? (stockRows[0].supplier_id || null) : finalSupplierId;
 
             if (availableStock < Number(item.qty_to_issue)) {
                 const [pRows] = await connection.execute('SELECT product_name FROM products WHERE id = ?', [item.product_id]);
                 const pName = pRows[0]?.product_name || `Product ID ${item.product_id}`;
-                throw new Error(`Stock tidak mencukupi untuk ${pName}. Dibutuhkan: ${item.qty_to_issue}, Tersedia di MATKOM: ${availableStock}.`);
+                throw new Error(`Stock tidak mencukupi untuk ${pName}. Dibutuhkan: ${item.qty_to_issue}, Tersedia di MATKOM Incoming: ${availableStock}.`);
             }
 
-            // 4. DECREMENT vendor stock from MATKOM (warehouse_id = 1)
-            await connection.execute(
-                `UPDATE warehouse_stocks SET qty_stock = qty_stock - ?, updated_at = NOW() 
-                 WHERE id = ?`,
-                [item.qty_to_issue, stockRows[0].id]
-            );
+            // 4. DECREMENT vendor stock from MATKOM Incoming (warehouse_id = 1)
+            await stockService.adjustWarehouseStock(connection, {
+                productId: item.product_id,
+                warehouseId: 1,
+                qty: -Number(item.qty_to_issue),
+                condition: 'OK',
+                supplierId: actualSourceSupplierId
+            });
 
-            // 5. INCREMENT Parent-Only stock (supplier_id = NULL) in PROD (warehouse_id = 2)
-            const [prodStockRows] = await connection.execute(
-                `SELECT id, qty_stock, hpp FROM warehouse_stocks 
-                 WHERE product_id = ? AND warehouse_id = 2 AND supplier_id IS NULL`,
-                [item.product_id]
-            );
-
-            if (prodStockRows.length > 0) {
-                const qtyOldProd = Number(prodStockRows[0].qty_stock || 0);
-                const hppOldProd = Number(prodStockRows[0].hpp || 0);
-                const qtyNewProd = Number(item.qty_to_issue || 0);
-                let hppNewProd = hppOldProd;
-                if (qtyOldProd + qtyNewProd > 0) {
-                    hppNewProd = (qtyOldProd * hppOldProd + qtyNewProd * hppMatkom) / (qtyOldProd + qtyNewProd);
-                }
+            // 5. Destination handling:
+            //    - To PREP (2-step): create internal_transfer_details ('In_Transit'); stock enters PREP AFTER CheckSheet receive!
+            //    - To PROD (legacy direct): immediately add to PROD (2) with supplier_id = NULL.
+            if (isToPrep) {
+                const [prodInfo] = await connection.execute('SELECT product_unit FROM products WHERE id = ?', [item.product_id]);
                 await connection.execute(
-                    `UPDATE warehouse_stocks SET qty_stock = qty_stock + ?, hpp = ?, updated_at = NOW() 
-                     WHERE id = ?`,
-                    [item.qty_to_issue, hppNewProd, prodStockRows[0].id]
+                    `INSERT INTO internal_transfer_details (
+                        transfer_id, product_id, supplier_id, qty_sent, qty_received, qty_rejected, unit, notes, created_at, updated_at
+                     ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, NOW(), NOW())`,
+                    [
+                        prepTransferId,
+                        item.product_id,
+                        finalSupplierId || actualSourceSupplierId,
+                        Number(item.qty_to_issue),
+                        prodInfo[0]?.product_unit || 'PCS',
+                        `Dari ${issuance.reference}`
+                    ]
                 );
             } else {
-                await connection.execute(
-                    `INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, hpp, created_at, updated_at) 
-                     VALUES (?, 2, NULL, ?, ?, NOW(), NOW())`,
-                    [item.product_id, item.qty_to_issue, hppMatkom]
-                );
+                await stockService.adjustWarehouseStock(connection, {
+                    productId: item.product_id,
+                    warehouseId: destWhId,
+                    qty: Number(item.qty_to_issue),
+                    condition: 'OK',
+                    supplierId: null,
+                    hpp: hppMatkom > 0 ? hppMatkom : null
+                });
             }
 
-            // 6. Update global product quantity (decrease since raw material components are consumed in production)
-            await connection.execute(
-                `UPDATE products SET product_quantity = GREATEST(0, product_quantity - ?) WHERE id = ?`,
-                [item.qty_to_issue, item.product_id]
-            );
-
-            // 7. Update work_order_materials.qty_issued
+            // 6. Update work_order_materials.qty_issued
             await connection.execute(
                 `UPDATE work_order_materials SET qty_issued = qty_issued + ?, updated_at = NOW() 
                  WHERE work_order_id = ? AND product_id = ?`,
@@ -398,13 +639,13 @@ exports.releaseMaterialIssuance = async (req, res) => {
             );
         }
 
-        // 8. Mark issuance as Completed/Issued
+        // 7. Mark issuance as Completed/Issued
         await connection.execute(
             `UPDATE material_issuances SET status = 'Issued', updated_at = NOW() WHERE id = ?`,
             [id]
         );
 
-        // 9. Update Work Order status to Released/In Production if it was Pending
+        // 8. Update Work Order status to Released if it was Pending
         await connection.execute(
             `UPDATE work_orders SET status = 'Released', updated_at = NOW() 
              WHERE id = ? AND status = 'Pending'`,
@@ -412,7 +653,15 @@ exports.releaseMaterialIssuance = async (req, res) => {
         );
 
         await connection.commit();
-        return res.json({ success: true, message: 'Material Issuance released. Warehouse mutation complete!' });
+        return res.json({
+            success: true,
+            message: isToPrep
+                ? `Barang telah dikirim dari MATKOM Incoming (${prepTransferRef}, status In_Transit). Menunggu verifikasi penerimaan (CheckSheet) oleh tim Preparation & Mixing di Tab 2.`
+                : 'Material Issuance released. Warehouse mutation complete!',
+            destination_warehouse_id: destWhId,
+            transfer_id: prepTransferId,
+            transfer_reference: prepTransferRef
+        });
     } catch (error) {
         await connection.rollback();
         console.error('Release Material Issuance Error:', error);
@@ -429,7 +678,12 @@ exports.getBOMs = async (req, res) => {
         let query = `
             SELECT b.*, 
                    COUNT(bi.id) as item_count,
-                   w.name as target_warehouse_name
+                   w.name as target_warehouse_name,
+                   COALESCE(SUM(bi.qty * COALESCE(bi.price, 0)), 0) as computed_material_cost,
+                   CASE
+                       WHEN COALESCE(b.total_cost, 0) > 0 THEN b.total_cost
+                       ELSE COALESCE(SUM(bi.qty * COALESCE(bi.price, 0)), 0) + COALESCE(b.labor_cost, 0) + COALESCE(b.overhead_cost, 0)
+                   END as computed_total_cost
             FROM boms b
             LEFT JOIN bom_items bi ON b.id = bi.bom_id
             LEFT JOIN warehouses w ON b.target_warehouse_id = w.id
@@ -441,7 +695,12 @@ exports.getBOMs = async (req, res) => {
         }
         query += ' GROUP BY b.id ORDER BY b.id DESC';
         const [rows] = await db.query(query, params);
-        return res.json({ success: true, data: serialize(rows) });
+        const normalized = rows.map((r) => ({
+            ...r,
+            material_cost: Number(r.computed_material_cost || 0),
+            total_cost: Number(r.computed_total_cost || 0)
+        }));
+        return res.json({ success: true, data: serialize(normalized) });
     } catch (error) {
         res.status(500).json({ message: error.message });
     }
@@ -461,16 +720,26 @@ exports.getBOMDetail = async (req, res) => {
         
         // Fetch all items with product ID join and warehouse name
         const [itemRows] = await db.execute(`
-            SELECT bi.*, p.id as product_id, w.name as warehouse_name
+            SELECT bi.*, p.id as product_id, p.std_packaging_qty, p.std_packaging_unit, w.name as warehouse_name
             FROM bom_items bi 
             LEFT JOIN products p ON bi.product_code = p.product_code 
             LEFT JOIN warehouses w ON bi.warehouse_id = w.id
             WHERE bi.bom_id = ? 
             ORDER BY bi.id ASC`, [id]);
-        
+
+        const bomData = { ...bomRows[0] };
+        const materialCostSum = itemRows.reduce(
+            (sum, it) => sum + (Number(it.qty || 0) * Number(it.price || 0)),
+            0
+        );
+        bomData.material_cost = materialCostSum;
+        if (Number(bomData.total_cost || 0) <= 0) {
+            bomData.total_cost = materialCostSum + Number(bomData.labor_cost || 0) + Number(bomData.overhead_cost || 0);
+        }
+
         return res.json({ 
             success: true, 
-            data: serialize(bomRows[0]), 
+            data: serialize(bomData), 
             items: serialize(itemRows) 
         });
     } catch (error) {
@@ -807,14 +1076,345 @@ exports.deleteBOM = async (req, res) => {
     }
 };
 
+// ─── PREP Stocks, Material Mixing & PREP → PROD Dispatch ─────────────────────
+exports.getPrepStocks = async (req, res) => {
+    try {
+        const prepWhId = await getPrepWarehouseId(db);
+        const [rows] = await db.execute(`
+            SELECT ws.id, ws.product_id, ws.warehouse_id, ws.supplier_id, ws.qty_stock, ws.hpp, ws.stock_condition,
+                   p.product_code, p.product_name, p.product_unit, p.product_type,
+                   p.std_packaging_qty, p.std_packaging_unit,
+                   s.supplier_name, s.supplier_code
+            FROM warehouse_stocks ws
+            JOIN products p ON ws.product_id = p.id
+            LEFT JOIN suppliers s ON ws.supplier_id = s.id
+            WHERE ws.warehouse_id = ?
+              AND COALESCE(ws.stock_condition, 'OK') = 'OK'
+              AND ws.qty_stock > 0
+            ORDER BY p.product_name ASC, s.supplier_name ASC
+        `, [prepWhId]);
+
+        return res.json({
+            success: true,
+            prep_warehouse_id: prepWhId,
+            data: serialize(rows)
+        });
+    } catch (error) {
+        console.error('getPrepStocks error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.getMixingBatches = async (req, res) => {
+    try {
+        const { work_order_id } = req.query;
+        let query = `
+            SELECT mmb.*,
+                   tp.product_code as target_product_code,
+                   tp.product_name as target_product_name,
+                   tp.product_unit as target_product_unit,
+                   wo.reference as wo_reference
+            FROM material_mixing_batches mmb
+            JOIN products tp ON mmb.target_product_id = tp.id
+            LEFT JOIN work_orders wo ON mmb.work_order_id = wo.id
+        `;
+        const params = [];
+        if (work_order_id) {
+            query += ' WHERE mmb.work_order_id = ?';
+            params.push(work_order_id);
+        }
+        query += ' ORDER BY mmb.id DESC';
+
+        const [batches] = await db.query(query, params);
+        for (const b of batches) {
+            const [inputs] = await db.execute(`
+                SELECT mmi.*,
+                       sp.product_code as source_product_code,
+                       sp.product_name as source_product_name,
+                       sp.product_unit as source_product_unit,
+                       s.supplier_name
+                FROM material_mixing_inputs mmi
+                JOIN products sp ON mmi.source_product_id = sp.id
+                LEFT JOIN suppliers s ON mmi.supplier_id = s.id
+                WHERE mmi.mixing_batch_id = ?
+                ORDER BY mmi.id ASC
+            `, [b.id]);
+            b.inputs = inputs;
+        }
+
+        return res.json({ success: true, data: serialize(batches) });
+    } catch (error) {
+        console.error('getMixingBatches error:', error);
+        return res.status(500).json({ success: false, message: error.message });
+    }
+};
+
+exports.createMixingBatch = async (req, res) => {
+    const connection = await db.getConnection();
+    try {
+        await connection.beginTransaction();
+        const { work_order_id, date, target_product_id, target_qty, notes, inputs } = req.body;
+
+        if (!target_product_id || !Number(target_qty) || Number(target_qty) <= 0) {
+            await connection.rollback();
+            return res.status(400).json({ success: false, message: 'Produk Material Mixing dan Qty Hasil wajib diisi (> 0).' });
+        }
+        if (!Array.isArray(inputs) || inputs.length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ success: false, message: 'Minimal pilih 1 material asal dari Gudang Preparation (PREP).' });
+        }
+
+        const prepWhId = await getPrepWarehouseId(connection);
+        const reference = await generateMixingReference(connection);
+        const outQty = Number(target_qty);
+        let totalInputQty = 0;
+        let totalCost = 0;
+        const resolvedInputs = [];
+
+        for (const inp of inputs) {
+            const srcProdId = Number(inp.source_product_id);
+            const supId = inp.supplier_id ? Number(inp.supplier_id) : null;
+            const qtyUsed = Number(inp.qty_used || 0);
+            if (!srcProdId || qtyUsed <= 0) continue;
+
+            // Check OK stock in PREP matching supplier_id
+            const [stockRows] = await connection.execute(
+                `SELECT id, qty_stock, hpp, supplier_id FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = ?
+                   AND COALESCE(stock_condition, 'OK') = 'OK'
+                   AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))
+                 LIMIT 1`,
+                [srcProdId, prepWhId, supId, supId]
+            );
+
+            const available = stockRows.length > 0 ? Number(stockRows[0].qty_stock || 0) : 0;
+            if (available < qtyUsed) {
+                const [pRows] = await connection.execute('SELECT product_name FROM products WHERE id = ?', [srcProdId]);
+                const pName = pRows[0]?.product_name || `Product ID ${srcProdId}`;
+                throw new Error(`Stok di PREP tidak mencukupi untuk ${pName}. Dibutuhkan: ${qtyUsed}, Tersedia di PREP: ${available}.`);
+            }
+
+            const unitCost = Number(stockRows[0].hpp || 0) || await stockService.resolveProductUnitCost(connection, srcProdId, prepWhId);
+            const lineCost = Number((unitCost * qtyUsed).toFixed(2));
+            totalInputQty += qtyUsed;
+            totalCost += lineCost;
+
+            // Deduct source material from PREP
+            await stockService.adjustWarehouseStock(connection, {
+                productId: srcProdId,
+                warehouseId: prepWhId,
+                qty: -qtyUsed,
+                condition: 'OK',
+                supplierId: supId
+            });
+
+            resolvedInputs.push({
+                source_product_id: srcProdId,
+                supplier_id: supId,
+                qty_used: qtyUsed,
+                unit_cost: unitCost,
+                total_cost: lineCost
+            });
+        }
+
+        if (resolvedInputs.length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ success: false, message: 'Tidak ada baris material asal yang valid.' });
+        }
+
+        const yieldLossQty = Math.max(0, Number((totalInputQty - outQty).toFixed(4)));
+        const unitCostOut = outQty > 0 ? Number((totalCost / outQty).toFixed(4)) : 0;
+
+        // Add converted Material Mixing product to PREP (OK stock, supplier_id = NULL)
+        await stockService.adjustWarehouseStock(connection, {
+            productId: Number(target_product_id),
+            warehouseId: prepWhId,
+            qty: outQty,
+            condition: 'OK',
+            supplierId: null,
+            hpp: unitCostOut > 0 ? unitCostOut : null
+        });
+
+        const [batchRes] = await connection.execute(
+            `INSERT INTO material_mixing_batches (
+                reference, work_order_id, warehouse_id, date, target_product_id, target_qty,
+                yield_loss_qty, total_cost, unit_cost, status, notes, created_by, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'Prepared', ?, ?, NOW(), NOW())`,
+            [
+                reference,
+                work_order_id ? Number(work_order_id) : null,
+                prepWhId,
+                date || new Date().toISOString().split('T')[0],
+                Number(target_product_id),
+                outQty,
+                yieldLossQty,
+                totalCost,
+                unitCostOut,
+                notes || null,
+                req.user?.name || 'Operator Preparation'
+            ]
+        );
+        const batchId = batchRes.insertId;
+
+        for (const r of resolvedInputs) {
+            await connection.execute(
+                `INSERT INTO material_mixing_inputs (
+                    mixing_batch_id, source_product_id, supplier_id, qty_used, unit_cost, total_cost, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, NOW())`,
+                [batchId, r.source_product_id, r.supplier_id, r.qty_used, r.unit_cost, r.total_cost]
+            );
+
+            // Register backflush substitution map if linked to a Work Order
+            if (work_order_id) {
+                await connection.execute(
+                    `INSERT INTO wo_mixing_substitutions (
+                        work_order_id, mixing_batch_id, source_product_id, mixing_product_id, qty_source_converted, created_at
+                     ) VALUES (?, ?, ?, ?, ?, NOW())`,
+                    [Number(work_order_id), batchId, r.source_product_id, Number(target_product_id), r.qty_used]
+                );
+            }
+        }
+
+        await connection.commit();
+        return res.status(201).json({
+            success: true,
+            message: `Material berhasil dikonversi menjadi Material Mixing (${reference}). ${work_order_id ? 'Mapping substitusi backflush WO otomatis tercatat.' : ''}`,
+            id: batchId,
+            reference
+        });
+    } catch (error) {
+        await connection.rollback();
+        console.error('createMixingBatch error:', error);
+        return res.status(400).json({ success: false, message: error.message });
+    } finally {
+        connection.release();
+    }
+};
+
+exports.dispatchPrepToProd = async (req, res) => {
+    const connection = await db.getConnection();
+    try {
+        await connection.beginTransaction();
+        const { work_order_id, date, notes, items } = req.body;
+
+        if (!Array.isArray(items) || items.length === 0) {
+            await connection.rollback();
+            return res.status(400).json({ success: false, message: 'Pilih minimal 1 item di Preparation untuk dikirim ke Produksi.' });
+        }
+
+        const prepWhId = await getPrepWarehouseId(connection);
+        const now = new Date();
+        const year = now.getFullYear().toString().slice(-2);
+        const month = String(now.getMonth() + 1).padStart(2, '0');
+        const prefix = `P2P/MAT-EPU/${year}/${month}/`;
+        const [latest] = await connection.execute(
+            'SELECT reference_no FROM internal_transfers WHERE reference_no LIKE ? ORDER BY id DESC LIMIT 1',
+            [`P2P/MAT-EPU/${year}/%`]
+        );
+        let seq = 1;
+        if (latest.length > 0) {
+            const parts = latest[0].reference_no.split('/');
+            const lastNum = parseInt(parts[parts.length - 1], 10);
+            if (!isNaN(lastNum)) seq = lastNum + 1;
+        }
+        const referenceNo = `${prefix}${String(seq).padStart(4, '0')}`;
+
+        let woRef = null;
+        if (work_order_id) {
+            const [woRows] = await connection.execute('SELECT reference FROM work_orders WHERE id = ?', [Number(work_order_id)]);
+            woRef = woRows[0]?.reference || null;
+        }
+
+        const [trfRes] = await connection.execute(
+            `INSERT INTO internal_transfers (
+                reference_no, transfer_type, from_warehouse_id, to_warehouse_id,
+                source_document_id, source_reference, status, transferred_by,
+                transfer_date, notes, created_at, updated_at
+             ) VALUES (?, 'PREP_TO_PROD', ?, 2, ?, ?, 'In_Transit', ?, ?, ?, NOW(), NOW())`,
+            [
+                referenceNo,
+                prepWhId,
+                work_order_id ? Number(work_order_id) : null,
+                woRef,
+                req.user?.name || 'Operator Preparation',
+                date || now.toISOString().split('T')[0],
+                notes || `Pengiriman dari Preparation (PREP) ke Produksi (PROD)`
+            ]
+        );
+        const transferId = trfRes.insertId;
+
+        for (const item of items) {
+            const prodId = Number(item.product_id);
+            const supId = item.supplier_id ? Number(item.supplier_id) : null;
+            const qty = Number(item.qty || 0);
+            if (!prodId || qty <= 0) continue;
+
+            const [stockRows] = await connection.execute(
+                `SELECT qty_stock, hpp FROM warehouse_stocks
+                 WHERE product_id = ? AND warehouse_id = ?
+                   AND COALESCE(stock_condition, 'OK') = 'OK'
+                   AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))
+                 LIMIT 1`,
+                [prodId, prepWhId, supId, supId]
+            );
+            const available = stockRows.length > 0 ? Number(stockRows[0].qty_stock || 0) : 0;
+            if (available < qty) {
+                const [pRows] = await connection.execute('SELECT product_name FROM products WHERE id = ?', [prodId]);
+                throw new Error(`Stok PREP tidak cukup untuk ${pRows[0]?.product_name || prodId}. Dibutuhkan: ${qty}, Tersedia: ${available}.`);
+            }
+
+            // Deduct from PREP (preserving supplier_id); stock enters PROD ONLY after Production verifies CheckSheet!
+            await stockService.adjustWarehouseStock(connection, {
+                productId: prodId,
+                warehouseId: prepWhId,
+                qty: -qty,
+                condition: 'OK',
+                supplierId: supId
+            });
+
+            const [prodInfo] = await connection.execute('SELECT product_unit FROM products WHERE id = ?', [prodId]);
+            await connection.execute(
+                `INSERT INTO internal_transfer_details (
+                    transfer_id, product_id, supplier_id, qty_sent, qty_received, qty_rejected, unit, notes, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, 0, 0, ?, ?, NOW(), NOW())`,
+                [transferId, prodId, supId, qty, prodInfo[0]?.product_unit || 'PCS', item.notes || '']
+            );
+        }
+
+        // Update mixing batches linked to this WO to 'Sent'
+        if (work_order_id) {
+            await connection.execute(
+                `UPDATE material_mixing_batches SET status = 'Sent', updated_at = NOW() WHERE work_order_id = ? AND status = 'Prepared'`,
+                [Number(work_order_id)]
+            );
+        }
+
+        await connection.commit();
+        return res.status(201).json({
+            success: true,
+            message: `Pengiriman PREP → PROD (${referenceNo}) telah dikirim (status In_Transit). Menunggu verifikasi CheckSheet di menu Penerimaan Material Produksi.`,
+            id: transferId,
+            reference_no: referenceNo
+        });
+    } catch (error) {
+        await connection.rollback();
+        console.error('dispatchPrepToProd error:', error);
+        return res.status(400).json({ success: false, message: error.message });
+    } finally {
+        connection.release();
+    }
+};
+
 exports.getMaterialIssuances = async (req, res) => {
     try {
         const { search, status } = req.query;
         let query = `
-            SELECT mi.*, wo.reference as wo_reference, p.product_name, p.product_code
+            SELECT mi.*, wo.reference as wo_reference, p.product_name, p.product_code,
+                   dw.short_name as destination_warehouse_short, dw.name as destination_warehouse_name
             FROM material_issuances mi
             JOIN work_orders wo ON mi.work_order_id = wo.id
             JOIN products p ON wo.parent_product_id = p.id
+            LEFT JOIN warehouses dw ON mi.destination_warehouse_id = dw.id
         `;
         let params = [];
         let conditions = [];
@@ -839,11 +1439,17 @@ exports.getMaterialIssuances = async (req, res) => {
         // Fetch details for each issuance
         for (let row of rows) {
             const [details] = await db.execute(`
-                SELECT mid.*, p.product_name, p.product_code, s.supplier_name
+                SELECT mid.*, p.product_name, p.product_code, p.product_unit,
+                       p.std_packaging_qty as product_std_packaging_qty,
+                       p.std_packaging_unit as product_std_packaging_unit,
+                       wom.qty_bom_raw, wom.use_std_packaging, wom.std_packaging_qty,
+                       wom.std_packaging_unit, wom.is_rounded_up,
+                       s.supplier_name
                 FROM material_issuance_details mid
                 JOIN products p ON mid.product_id = p.id
                 LEFT JOIN suppliers s ON mid.supplier_id = s.id
-                WHERE mid.issuance_id = ?`, [row.id]);
+                LEFT JOIN work_order_materials wom ON wom.work_order_id = ? AND wom.product_id = mid.product_id
+                WHERE mid.issuance_id = ?`, [row.work_order_id, row.id]);
             row.details = details;
         }
 
@@ -887,10 +1493,23 @@ exports.updateWorkOrder = async (req, res) => {
             for (const mat of materials) {
                 const prev = existing.find(e => Number(e.product_id) === Number(mat.product_id));
                 const qtyIssued = prev ? Number(prev.qty_issued) : 0;
+                const useStdPack = mat.use_std_packaging ? 1 : 0;
+                const isRoundedUp = mat.is_rounded_up ? 1 : 0;
+                const qtyBomRaw = mat.qty_bom_raw !== undefined && mat.qty_bom_raw !== null
+                    ? Number(mat.qty_bom_raw)
+                    : Number(mat.qty_required || 0);
+                const stdPackQty = mat.std_packaging_qty !== undefined && mat.std_packaging_qty !== null
+                    ? Number(mat.std_packaging_qty)
+                    : null;
+                const stdPackUnit = mat.std_packaging_unit ? String(mat.std_packaging_unit).trim().toUpperCase() : null;
+
                 await connection.execute(
-                    `INSERT INTO work_order_materials (work_order_id, product_id, qty_required, qty_issued, created_at, updated_at)
-                     VALUES (?, ?, ?, ?, NOW(), NOW())`,
-                    [id, mat.product_id, mat.qty_required, qtyIssued]
+                    `INSERT INTO work_order_materials (
+                        work_order_id, product_id, qty_bom_raw, qty_required, qty_issued,
+                        use_std_packaging, std_packaging_qty, std_packaging_unit, is_rounded_up,
+                        created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+                    [id, mat.product_id, qtyBomRaw, mat.qty_required, qtyIssued, useStdPack, stdPackQty, stdPackUnit, isRoundedUp]
                 );
             }
         }

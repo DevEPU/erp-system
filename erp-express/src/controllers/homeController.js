@@ -343,13 +343,16 @@ exports.pendingPurchasesList = async (req, res) => {
 exports.supplierProcurementStats = async (req, res) => {
     try {
         const [[{ active_suppliers }]] = await db.execute(`SELECT COUNT(*) as active_suppliers FROM suppliers WHERE is_active = 1`);
-        const [[{ active_pos }]] = await db.execute(`SELECT COUNT(*) as active_pos FROM purchase_orders WHERE is_closed = 0 AND LOWER(status) != 'cancelled'`);
+        const [[{ active_pos }]] = await db.execute(`SELECT COUNT(*) as active_pos FROM purchase_orders WHERE is_closed = 0 AND LOWER(COALESCE(status, '')) != 'cancelled'`);
         const [[{ todays_receipts }]] = await db.execute(`SELECT COUNT(*) as todays_receipts FROM goods_receipts WHERE DATE(date) = CURDATE()`);
-        const [[{ pending_invoices }]] = await db.execute(`SELECT COUNT(*) as pending_invoices FROM purchase_invoices WHERE LOWER(status) = 'unpaid' OR LOWER(status) = 'pending'`);
-        const [[{ pending_prs }]] = await db.execute(`SELECT COUNT(*) as pending_prs FROM purchases WHERE LOWER(status) = 'pending'`);
-        const [[{ total_hutang }]] = await db.execute(`SELECT COALESCE(SUM(due_amount), 0) as total_hutang FROM purchase_invoices WHERE LOWER(status) = 'unpaid' OR LOWER(status) = 'pending'`);
-        const [[{ active_returns }]] = await db.execute(`SELECT COUNT(*) as active_returns FROM purchase_returns WHERE LOWER(status) = 'pending' OR status IS NULL OR status = ''`);
-        const [[{ monthly_spend }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as monthly_spend FROM purchase_invoices WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE())`);
+        const [[{ pending_invoices }]] = await db.execute(`SELECT COUNT(*) as pending_invoices FROM purchase_invoices WHERE LOWER(COALESCE(status, '')) IN ('unpaid', 'pending', 'partial')`);
+        const [[{ pending_prs }]] = await db.execute(`SELECT COUNT(*) as pending_prs FROM purchases WHERE LOWER(COALESCE(status, '')) = 'pending'`);
+        const [[{ total_hutang }]] = await db.execute(`SELECT COALESCE(SUM(due_amount), 0) as total_hutang FROM purchase_invoices WHERE LOWER(COALESCE(status, '')) IN ('unpaid', 'pending', 'partial')`);
+        const [[{ open_pr_ret }]] = await db.execute(`SELECT COUNT(*) as open_pr_ret FROM purchase_returns WHERE LOWER(COALESCE(status, '')) IN ('pending', '') OR status IS NULL`);
+        const [[{ open_vendor_claims }]] = await db.execute(`SELECT COUNT(*) as open_vendor_claims FROM vendor_claims WHERE UPPER(COALESCE(status, '')) IN ('QUARANTINED', 'PENDING', 'IN_PROGRESS')`);
+        const [[{ open_vendor_ng }]] = await db.execute(`SELECT COUNT(*) as open_vendor_ng FROM ng_disposals WHERE source_type = 'Vendor_Claim' AND status != 'Completed'`);
+        const active_returns = Number(open_pr_ret || 0) + Number(open_vendor_claims || 0) + Number(open_vendor_ng || 0);
+        const [[{ monthly_spend }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as monthly_spend FROM purchase_invoices WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
 
         return res.json(serialize({
             active_suppliers,
@@ -359,6 +362,7 @@ exports.supplierProcurementStats = async (req, res) => {
             pending_prs,
             total_hutang,
             active_returns,
+            open_vendor_claims,
             monthly_spend
         }));
     } catch (error) { 
@@ -378,14 +382,31 @@ exports.inventoryStats = async (req, res) => {
         const [[{ total_categories }]] = await db.execute(`SELECT COUNT(*) as total_categories FROM categories`);
         const [[{ total_warehouses }]] = await db.execute(`SELECT COUNT(*) as total_warehouses FROM warehouses WHERE is_active = 1`);
         const [[{ low_stock }]] = await db.execute(`SELECT COUNT(*) as low_stock FROM product_locations WHERE stock <= min_qty AND min_qty > 0`);
-        const [[{ stock_in_today }]] = await db.execute(`SELECT COUNT(*) as stock_in_today FROM goods_receipts WHERE DATE(date) = CURDATE()`);
-        const [[{ stock_out_today }]] = await db.execute(`SELECT COUNT(*) as stock_out_today FROM sales WHERE DATE(date) = CURDATE()`);
+
+        const [[{ gr_today }]] = await db.execute(`SELECT COUNT(*) as gr_today FROM goods_receipts WHERE DATE(date) = CURDATE()`);
+        const [[{ fg_today }]] = await db.execute(`SELECT COUNT(*) as fg_today FROM production_outputs WHERE status = 'Received_FG' AND DATE(updated_at) = CURDATE()`);
+        const [[{ crusher_today }]] = await db.execute(`SELECT COUNT(*) as crusher_today FROM crusher_logs WHERE DATE(created_at) = CURDATE()`);
+        const stock_in_today = Number(gr_today || 0) + Number(fg_today || 0) + Number(crusher_today || 0);
+
+        const [[{ sj_today }]] = await db.execute(`SELECT COUNT(*) as sj_today FROM surat_jalan WHERE DATE(delivery_date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ mi_today }]] = await db.execute(`SELECT COUNT(*) as mi_today FROM material_issuances WHERE DATE(date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ sales_today }]] = await db.execute(`SELECT COUNT(*) as sales_today FROM sales WHERE DATE(date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const stock_out_today = Number(sj_today || 0) + Number(mi_today || 0) + Number(sales_today || 0);
+
         const [[{ adjustments_this_month }]] = await db.execute(`SELECT COUNT(*) as adjustments_this_month FROM adjustments WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE())`);
-        const [[{ total_stock_value }]] = await db.execute(`
-            SELECT COALESCE(SUM(p.product_price * pl.stock), 0) as total_stock_value 
-            FROM product_locations pl 
-            JOIN products p ON pl.product_id = p.id
+
+        // Real-time stock value separated by OK vs NG/Hold/Quarantine from warehouse_stocks
+        const [[stockAgg]] = await db.execute(`
+            SELECT
+                COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock ELSE 0 END), 0) AS total_ok_qty,
+                COALESCE(SUM(CASE WHEN ws.stock_condition IN ('NG', 'Hold', 'Quarantine') THEN ws.qty_stock ELSE 0 END), 0) AS total_ng_qty,
+                COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), p.product_price, 0) ELSE 0 END), 0) AS ok_stock_value,
+                COALESCE(SUM(CASE WHEN ws.stock_condition IN ('NG', 'Hold', 'Quarantine') THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), p.product_price, 0) ELSE 0 END), 0) AS total_ng_value
+            FROM warehouse_stocks ws
+            JOIN products p ON ws.product_id = p.id
+            WHERE ws.qty_stock > 0
         `);
+        const [[{ pending_ng_disposals }]] = await db.execute(`SELECT COUNT(*) as pending_ng_disposals FROM ng_disposals WHERE status != 'Completed'`);
 
         return res.json(serialize({
             total_products,
@@ -395,7 +416,11 @@ exports.inventoryStats = async (req, res) => {
             stock_in_today,
             stock_out_today,
             adjustments_this_month,
-            total_stock_value
+            total_stock_value: stockAgg?.ok_stock_value || 0,
+            total_ok_qty: stockAgg?.total_ok_qty || 0,
+            total_ng_qty: stockAgg?.total_ng_qty || 0,
+            total_ng_value: stockAgg?.total_ng_value || 0,
+            pending_ng_disposals
         }));
     } catch (error) { 
         console.error('inventoryStats Error:', error);
@@ -407,12 +432,34 @@ exports.salesStats = async (req, res) => {
     try {
         const [[{ total_customers }]] = await db.execute(`SELECT COUNT(*) as total_customers FROM customers`);
         const [[{ active_quotations }]] = await db.execute(`SELECT COUNT(*) as active_quotations FROM customer_forecasts`);
-        const [[{ total_sales_today }]] = await db.execute(`SELECT COUNT(*) as total_sales_today FROM sales WHERE DATE(date) = CURDATE()`);
-        const [[{ unpaid_invoices }]] = await db.execute(`SELECT COUNT(*) as unpaid_invoices FROM sales WHERE LOWER(payment_status) = 'unpaid' OR LOWER(payment_status) = 'partial'`);
-        const [[{ total_piutang }]] = await db.execute(`SELECT COALESCE(SUM(due_amount), 0) as total_piutang FROM sales WHERE LOWER(payment_status) = 'unpaid' OR LOWER(payment_status) = 'partial'`);
-        const [[{ monthly_revenue }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as monthly_revenue FROM sales WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(status) != 'cancelled'`);
+
+        const [[{ legacy_today }]] = await db.execute(`SELECT COUNT(*) as legacy_today FROM sales WHERE DATE(date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvsj_today }]] = await db.execute(`SELECT COUNT(*) as pvsj_today FROM penjualan_via_sj WHERE DATE(date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvso_today }]] = await db.execute(`SELECT COUNT(*) as pvso_today FROM penjualan_via_so WHERE DATE(date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvl_today }]] = await db.execute(`SELECT COUNT(*) as pvl_today FROM penjualan_langsung WHERE DATE(date) = CURDATE() AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const total_sales_today = Number(legacy_today || 0) + Number(pvsj_today || 0) + Number(pvso_today || 0) + Number(pvl_today || 0);
+
+        const [[{ leg_unpaid, leg_piutang }]] = await db.execute(`SELECT COUNT(*) as leg_unpaid, COALESCE(SUM(due_amount), 0) as leg_piutang FROM sales WHERE LOWER(COALESCE(payment_status, '')) IN ('unpaid', 'partial')`);
+        const [[{ pvsj_unpaid, pvsj_piutang }]] = await db.execute(`SELECT COUNT(*) as pvsj_unpaid, COALESCE(SUM(total_amount), 0) as pvsj_piutang FROM penjualan_via_sj WHERE LOWER(COALESCE(status, '')) IN ('unpaid', 'partial', 'pending')`);
+        const [[{ pvso_unpaid, pvso_piutang }]] = await db.execute(`SELECT COUNT(*) as pvso_unpaid, COALESCE(SUM(total_amount), 0) as pvso_piutang FROM penjualan_via_so WHERE LOWER(COALESCE(status, '')) IN ('unpaid', 'partial', 'pending')`);
+        const [[{ pvl_unpaid, pvl_piutang }]] = await db.execute(`SELECT COUNT(*) as pvl_unpaid, COALESCE(SUM(total_amount), 0) as pvl_piutang FROM penjualan_langsung WHERE LOWER(COALESCE(status, '')) IN ('unpaid', 'partial', 'pending')`);
+
+        const unpaid_invoices = Number(leg_unpaid || 0) + Number(pvsj_unpaid || 0) + Number(pvso_unpaid || 0) + Number(pvl_unpaid || 0);
+        const total_piutang = Number(leg_piutang || 0) + Number(pvsj_piutang || 0) + Number(pvso_piutang || 0) + Number(pvl_piutang || 0);
+
+        const [[{ leg_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as leg_rev FROM sales WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvsj_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as pvsj_rev FROM penjualan_via_sj WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvso_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as pvso_rev FROM penjualan_via_so WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvl_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as pvl_rev FROM penjualan_langsung WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const monthly_revenue = Number(leg_rev || 0) + Number(pvsj_rev || 0) + Number(pvso_rev || 0) + Number(pvl_rev || 0);
+
         const [[{ monthly_target }]] = await db.execute(`SELECT COALESCE(SUM(target_amount), 0) as monthly_target FROM target_sales WHERE month = MONTH(CURDATE()) AND year = YEAR(CURDATE()) AND LOWER(status) = 'approved'`);
-        const [[{ active_returns }]] = await db.execute(`SELECT COUNT(*) as active_returns FROM sale_returns WHERE LOWER(status) = 'pending' OR status IS NULL OR status = ''`);
+
+        const [[{ sr_cnt }]] = await db.execute(`SELECT COUNT(*) as sr_cnt FROM sale_returns WHERE LOWER(COALESCE(status, '')) = 'pending' OR status IS NULL OR status = ''`);
+        const [[{ rp_cnt }]] = await db.execute(`SELECT COUNT(*) as rp_cnt FROM retur_penjualan WHERE LOWER(COALESCE(status, '')) IN ('pending', 'open', '') OR status IS NULL`);
+        const [[{ rsj_cnt }]] = await db.execute(`SELECT COUNT(*) as rsj_cnt FROM retur_surat_jalan WHERE LOWER(COALESCE(status, '')) IN ('pending', 'open', '') OR status IS NULL`);
+        const [[{ cc_cnt }]] = await db.execute(`SELECT COUNT(*) as cc_cnt FROM customer_claims WHERE investigation_status != 'Completed'`);
+        const active_returns = Number(sr_cnt || 0) + Number(rp_cnt || 0) + Number(rsj_cnt || 0) + Number(cc_cnt || 0);
 
         return res.json(serialize({
             total_customers,
@@ -432,27 +479,27 @@ exports.salesStats = async (req, res) => {
 
 exports.manufacturingStats = async (req, res) => {
     try {
-        // Total products in system
         const [[{ total_products }]] = await db.execute(`SELECT COUNT(*) as total_products FROM products`);
-        // Products tagged as Raw Material
         const [[{ raw_materials }]] = await db.execute(`SELECT COUNT(*) as raw_materials FROM products WHERE product_type = 'Raw Material'`);
-        // Products with a BOM code
         const [[{ bom_products }]] = await db.execute(`SELECT COUNT(*) as bom_products FROM products WHERE bom_code IS NOT NULL AND bom_code != ''`);
-        // Active (open) purchase orders for raw material procurement
-        const [[{ open_pos }]] = await db.execute(`SELECT COUNT(*) as open_pos FROM purchase_orders WHERE is_closed = 0 AND LOWER(status) != 'cancelled'`);
-        // Goods receipts this month (inbound raw materials)
+        const [[{ open_pos }]] = await db.execute(`SELECT COUNT(*) as open_pos FROM purchase_orders WHERE is_closed = 0 AND LOWER(COALESCE(status, '')) != 'cancelled'`);
         const [[{ gr_this_month }]] = await db.execute(`SELECT COUNT(*) as gr_this_month FROM goods_receipts WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE())`);
-        // Low stock raw materials
         const [[{ low_stock_materials }]] = await db.execute(`
             SELECT COUNT(*) as low_stock_materials 
             FROM product_locations pl 
             JOIN products p ON pl.product_id = p.id 
             WHERE pl.stock <= pl.min_qty AND pl.min_qty > 0
         `);
-        // Material spend this month (approved POs)
         const [[{ material_spend }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) as material_spend FROM purchase_orders WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(status) = 'approved'`);
-        // Total active suppliers (vendors / material suppliers)
         const [[{ active_suppliers }]] = await db.execute(`SELECT COUNT(*) as active_suppliers FROM suppliers WHERE is_active = 1`);
+
+        // Live Manufacturing & QC Gate & Crusher telemetry
+        const [[{ active_wos }]] = await db.execute(`SELECT COUNT(*) as active_wos FROM work_orders WHERE LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')`);
+        const [[{ qc_gate_pending }]] = await db.execute(`SELECT COUNT(*) as qc_gate_pending FROM production_outputs WHERE status IN ('Pending_QC', 'QC_Verified')`);
+        const [[{ ng_disposal_pending }]] = await db.execute(`SELECT COUNT(*) as ng_disposal_pending FROM ng_disposals WHERE status != 'Completed'`);
+        const [[{ crusher_total_kg }]] = await db.execute(`SELECT COALESCE(SUM(qty_regrind_resin), 0) as crusher_total_kg FROM crusher_logs`);
+        const [[{ fg_ok_this_month }]] = await db.execute(`SELECT COALESCE(SUM(qty_ok), 0) as fg_ok_this_month FROM production_outputs WHERE status = 'Received_FG' AND MONTH(updated_at) = MONTH(CURDATE()) AND YEAR(updated_at) = YEAR(CURDATE())`);
+        const [[{ ng_this_month }]] = await db.execute(`SELECT COALESCE(SUM(qty_ng), 0) as ng_this_month FROM production_outputs WHERE MONTH(created_at) = MONTH(CURDATE()) AND YEAR(created_at) = YEAR(CURDATE())`);
 
         return res.json(serialize({
             total_products,
@@ -462,10 +509,195 @@ exports.manufacturingStats = async (req, res) => {
             gr_this_month,
             low_stock_materials,
             material_spend,
-            active_suppliers
+            active_suppliers,
+            active_wos,
+            qc_gate_pending,
+            ng_disposal_pending,
+            crusher_total_kg,
+            fg_ok_this_month,
+            ng_this_month
         }));
     } catch (error) { 
         console.error('manufacturingStats Error:', error);
         res.status(500).json({ message: error.message }); 
+    }
+};
+
+exports.kasBankStats = async (req, res) => {
+    try {
+        const [[balances]] = await db.execute(`
+            SELECT
+                COALESCE(SUM(CASE WHEN account_type = 'Cash' THEN current_balance ELSE 0 END), 0) AS saldo_kas,
+                COALESCE(SUM(CASE WHEN account_type = 'Bank' THEN current_balance ELSE 0 END), 0) AS saldo_bank,
+                COUNT(*) AS total_accounts
+            FROM bank_accounts
+            WHERE status = 'Active'
+        `);
+        const [accounts] = await db.execute(`
+            SELECT id, code, name, account_type, account_number, current_balance
+            FROM bank_accounts
+            WHERE status = 'Active'
+            ORDER BY account_type ASC, name ASC
+        `);
+        const [[todayTx]] = await db.execute(`
+            SELECT
+                COALESCE(SUM(CASE WHEN transaction_type = 'IN' THEN amount ELSE 0 END), 0) AS penerimaan_hari_ini,
+                COALESCE(SUM(CASE WHEN transaction_type = 'OUT' THEN amount ELSE 0 END), 0) AS pengeluaran_hari_ini,
+                COALESCE(SUM(CASE WHEN transaction_type = 'TRANSFER' THEN amount ELSE 0 END), 0) AS transfer_hari_ini
+            FROM cash_transactions
+            WHERE DATE(date) = CURDATE() AND COALESCE(status, 'Posted') != 'Cancelled'
+        `);
+        const [[monthTx]] = await db.execute(`
+            SELECT
+                COALESCE(SUM(CASE WHEN transaction_type = 'IN' THEN amount ELSE 0 END), 0) AS penerimaan_bulan_ini,
+                COALESCE(SUM(CASE WHEN transaction_type = 'OUT' THEN amount ELSE 0 END), 0) AS pengeluaran_bulan_ini,
+                COUNT(*) AS transaksi_bulan_ini
+            FROM cash_transactions
+            WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND COALESCE(status, 'Posted') != 'Cancelled'
+        `);
+        const [recent_transactions] = await db.execute(`
+            SELECT ct.id, ct.reference, DATE_FORMAT(ct.date, '%Y-%m-%d') AS date_str,
+                   ct.transaction_type, ct.payee, ct.description, ct.amount, ct.status,
+                   fb.name AS from_bank_name, tb.name AS to_bank_name, c.name AS coa_name
+            FROM cash_transactions ct
+            LEFT JOIN bank_accounts fb ON ct.from_bank_id = fb.id
+            LEFT JOIN bank_accounts tb ON ct.to_bank_id = tb.id
+            LEFT JOIN chart_of_accounts c ON ct.coa_id = c.id
+            ORDER BY ct.date DESC, ct.id DESC
+            LIMIT 8
+        `);
+
+        return res.json(serialize({
+            saldo_kas: balances?.saldo_kas || 0,
+            saldo_bank: balances?.saldo_bank || 0,
+            total_saldo: Number(balances?.saldo_kas || 0) + Number(balances?.saldo_bank || 0),
+            total_accounts: balances?.total_accounts || 0,
+            penerimaan_hari_ini: todayTx?.penerimaan_hari_ini || 0,
+            pengeluaran_hari_ini: todayTx?.pengeluaran_hari_ini || 0,
+            transfer_hari_ini: todayTx?.transfer_hari_ini || 0,
+            penerimaan_bulan_ini: monthTx?.penerimaan_bulan_ini || 0,
+            pengeluaran_bulan_ini: monthTx?.pengeluaran_bulan_ini || 0,
+            transaksi_bulan_ini: monthTx?.transaksi_bulan_ini || 0,
+            accounts,
+            recent_transactions
+        }));
+    } catch (error) {
+        console.error('kasBankStats Error:', error);
+        res.status(500).json({ message: error.message });
+    }
+};
+
+exports.glStats = async (req, res) => {
+    try {
+        const [[{ total_accounts }]] = await db.execute(`SELECT COUNT(*) AS total_accounts FROM chart_of_accounts WHERE is_active = 1`);
+        const [[{ journals_this_month }]] = await db.execute(`SELECT COUNT(*) AS journals_this_month FROM journal_entries WHERE status = 'Posted' AND MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE())`);
+        const [[{ total_journals }]] = await db.execute(`SELECT COUNT(*) AS total_journals FROM journal_entries WHERE status = 'Posted'`);
+        const [[totals]] = await db.execute(`
+            SELECT
+                COALESCE(SUM(jl.debit), 0) AS total_debit,
+                COALESCE(SUM(jl.credit), 0) AS total_credit,
+                COALESCE(SUM(CASE WHEN MONTH(je.date) = MONTH(CURDATE()) AND YEAR(je.date) = YEAR(CURDATE()) THEN jl.debit ELSE 0 END), 0) AS monthly_debit,
+                COALESCE(SUM(CASE WHEN MONTH(je.date) = MONTH(CURDATE()) AND YEAR(je.date) = YEAR(CURDATE()) THEN jl.credit ELSE 0 END), 0) AS monthly_credit
+            FROM journal_entry_lines jl
+            JOIN journal_entries je ON jl.journal_id = je.id
+            WHERE je.status = 'Posted'
+        `);
+        const [recent_journals] = await db.execute(`
+            SELECT je.id, je.reference, DATE_FORMAT(je.date, '%Y-%m-%d') AS date_str,
+                   je.description, je.source_type, je.journal_type, je.status,
+                   COALESCE((SELECT SUM(debit) FROM journal_entry_lines WHERE journal_id = je.id), 0) AS total_debit,
+                   COALESCE((SELECT SUM(credit) FROM journal_entry_lines WHERE journal_id = je.id), 0) AS total_credit
+            FROM journal_entries je
+            ORDER BY je.date DESC, je.id DESC
+            LIMIT 8
+        `);
+
+        return res.json(serialize({
+            total_accounts,
+            journals_this_month,
+            total_journals,
+            total_debit: totals?.total_debit || 0,
+            total_credit: totals?.total_credit || 0,
+            monthly_debit: totals?.monthly_debit || 0,
+            monthly_credit: totals?.monthly_credit || 0,
+            recent_journals
+        }));
+    } catch (error) {
+        console.error('glStats Error:', error);
+        res.status(500).json({ message: error.message });
+    }
+};
+
+exports.executiveOverview = async (req, res) => {
+    try {
+        const [[stockAgg]] = await db.execute(`
+            SELECT
+                COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock ELSE 0 END), 0) AS ok_qty,
+                COALESCE(SUM(CASE WHEN ws.stock_condition IN ('NG', 'Hold', 'Quarantine') THEN ws.qty_stock ELSE 0 END), 0) AS ng_qty,
+                COALESCE(SUM(CASE WHEN COALESCE(ws.stock_condition, 'OK') = 'OK' THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), p.product_price, 0) ELSE 0 END), 0) AS ok_value,
+                COALESCE(SUM(CASE WHEN ws.stock_condition IN ('NG', 'Hold', 'Quarantine') THEN ws.qty_stock * COALESCE(NULLIF(ws.hpp, 0), p.product_price, 0) ELSE 0 END), 0) AS ng_value
+            FROM warehouse_stocks ws
+            JOIN products p ON ws.product_id = p.id
+            WHERE ws.qty_stock > 0
+        `);
+        const [[{ low_stock }]] = await db.execute(`SELECT COUNT(*) AS low_stock FROM product_locations WHERE stock <= min_qty AND min_qty > 0`);
+        const [[{ pending_ng_disposals }]] = await db.execute(`SELECT COUNT(*) AS pending_ng_disposals FROM ng_disposals WHERE status != 'Completed'`);
+
+        const [[{ active_pos }]] = await db.execute(`SELECT COUNT(*) AS active_pos FROM purchase_orders WHERE is_closed = 0 AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ total_hutang }]] = await db.execute(`SELECT COALESCE(SUM(due_amount), 0) AS total_hutang FROM purchase_invoices WHERE LOWER(COALESCE(status, '')) IN ('unpaid', 'pending', 'partial')`);
+
+        const [[{ leg_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) AS leg_rev FROM sales WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvsj_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) AS pvsj_rev FROM penjualan_via_sj WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvso_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) AS pvso_rev FROM penjualan_via_so WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ pvl_rev }]] = await db.execute(`SELECT COALESCE(SUM(total_amount), 0) AS pvl_rev FROM penjualan_langsung WHERE MONTH(date) = MONTH(CURDATE()) AND YEAR(date) = YEAR(CURDATE()) AND LOWER(COALESCE(status, '')) != 'cancelled'`);
+        const [[{ leg_ar }]] = await db.execute(`SELECT COALESCE(SUM(due_amount), 0) AS leg_ar FROM sales WHERE LOWER(COALESCE(payment_status, '')) IN ('unpaid', 'partial')`);
+
+        const [[{ active_wos }]] = await db.execute(`SELECT COUNT(*) AS active_wos FROM work_orders WHERE LOWER(COALESCE(status, '')) NOT IN ('completed', 'closed', 'cancelled')`);
+        const [[{ qc_gate_pending }]] = await db.execute(`SELECT COUNT(*) AS qc_gate_pending FROM production_outputs WHERE status IN ('Pending_QC', 'QC_Verified')`);
+        const [[{ crusher_kg }]] = await db.execute(`SELECT COALESCE(SUM(qty_regrind_resin), 0) AS crusher_kg FROM crusher_logs`);
+
+        const [[cashAgg]] = await db.execute(`SELECT COALESCE(SUM(current_balance), 0) AS total_kas_bank FROM bank_accounts WHERE status = 'Active'`);
+        const [[glAgg]] = await db.execute(`
+            SELECT COUNT(DISTINCT je.id) AS journals_month, COALESCE(SUM(jl.debit), 0) AS total_debit
+            FROM journal_entries je
+            LEFT JOIN journal_entry_lines jl ON jl.journal_id = je.id
+            WHERE je.status = 'Posted' AND MONTH(je.date) = MONTH(CURDATE()) AND YEAR(je.date) = YEAR(CURDATE())
+        `);
+        const [[{ pending_approvals }]] = await db.execute(`SELECT COUNT(*) AS pending_approvals FROM approval_requests WHERE status = 'pending'`);
+
+        return res.json(serialize({
+            inventory: {
+                ok_qty: stockAgg?.ok_qty || 0,
+                ng_qty: stockAgg?.ng_qty || 0,
+                ok_value: stockAgg?.ok_value || 0,
+                ng_value: stockAgg?.ng_value || 0,
+                low_stock,
+                pending_ng_disposals
+            },
+            procurement: {
+                active_pos,
+                total_hutang
+            },
+            sales: {
+                monthly_revenue: Number(leg_rev || 0) + Number(pvsj_rev || 0) + Number(pvso_rev || 0) + Number(pvl_rev || 0),
+                total_piutang: leg_ar || 0
+            },
+            manufacturing: {
+                active_wos,
+                qc_gate_pending,
+                crusher_kg
+            },
+            finance: {
+                total_kas_bank: cashAgg?.total_kas_bank || 0,
+                journals_month: glAgg?.journals_month || 0,
+                monthly_debit: glAgg?.total_debit || 0
+            },
+            approvals: {
+                pending_total: pending_approvals || 0
+            }
+        }));
+    } catch (error) {
+        console.error('executiveOverview Error:', error);
+        res.status(500).json({ message: error.message });
     }
 };

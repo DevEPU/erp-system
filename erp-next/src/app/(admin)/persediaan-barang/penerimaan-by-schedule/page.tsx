@@ -22,10 +22,15 @@ import {
   PlusCircle,
   MinusCircle,
   ShieldCheck,
-  Tag
+  Tag,
+  Hash,
+  TrendingUp
 } from "lucide-react";
 import api from "@/lib/api";
 import { useReceiptByScheduleEnabled } from "@/lib/config";
+import FilterBar from "@/components/ui/FilterBar";
+import SortFilterModal from "@/components/ui/SortFilterModal";
+import TablePagination from "@/components/ui/TablePagination";
 
 interface ReceiptItem {
   id: string;
@@ -82,9 +87,16 @@ export default function PenerimaanBySchedulePage() {
   const [receipts, setReceipts] = useState<GoodsReceiptSchedule[]>([]);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [monthFilter, setMonthFilter] = useState<number | "all">("all");
+  const [yearFilter, setYearFilter] = useState<string>("all");
+  const [sortConfig, setSortConfig] = useState<{ key: string; order: "asc" | "desc" }>({ key: "id", order: "desc" });
+  const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [totalPages, setTotalPages] = useState(1);
   const [totalItems, setTotalItems] = useState(0);
+  const [summaryStats, setSummaryStats] = useState<{ pendingCount: number; totalQtyOk: number; totalDocs: number } | null>(null);
 
   // Modal State
   const [selectedReceipt, setSelectedReceipt] = useState<GoodsReceiptSchedule | null>(null);
@@ -102,12 +114,22 @@ export default function PenerimaanBySchedulePage() {
     setLoading(true);
     try {
       const res = await api.express.get("/receipt-by-schedule", {
-        params: { search, page, limit: 10 }
+        params: {
+          search,
+          status: statusFilter,
+          month: monthFilter,
+          year: yearFilter,
+          sort_key: sortConfig.key,
+          sort_order: sortConfig.order,
+          page,
+          limit: pageSize
+        }
       });
       if (res && res.data) {
         setReceipts(res.data.data || []);
         setTotalPages(res.data.totalPages || 1);
         setTotalItems(res.data.totalItems || 0);
+        if (res.data.summary) setSummaryStats(res.data.summary);
       }
     } catch (err) {
       console.error("Failed to fetch schedule receipts:", err);
@@ -120,7 +142,14 @@ export default function PenerimaanBySchedulePage() {
     if (isEnabled) {
       fetchReceipts();
     }
-  }, [isEnabled, search, page]);
+  }, [isEnabled, search, statusFilter, monthFilter, yearFilter, sortConfig, page, pageSize]);
+
+  const activeFilterCount = [
+    statusFilter !== "all",
+    monthFilter !== "all",
+    yearFilter !== "all",
+    sortConfig.key !== "id" || sortConfig.order !== "desc"
+  ].filter(Boolean).length;
 
   const handleOpenDetailModal = async (receipt: GoodsReceiptSchedule, mode: "view" | "receive" = "view") => {
     setSelectedReceipt(receipt);
@@ -264,11 +293,52 @@ export default function PenerimaanBySchedulePage() {
     );
   }
 
-  const grandTotalQtyOk = receipts.reduce((acc, curr) => acc + Number(curr.total_qty_ok || (curr.status === "Completed" ? curr.total_qty : 0)), 0);
-  const pendingCount = receipts.filter(r => r.status === "Pending").length;
+  const grandTotalQtyOk = summaryStats
+    ? summaryStats.totalQtyOk
+    : receipts.reduce((acc, curr) => acc + Number(curr.total_qty_ok || (curr.status === "Completed" ? curr.total_qty : 0)), 0);
+  const pendingCount = summaryStats
+    ? summaryStats.pendingCount
+    : receipts.filter(r => r.status === "Pending").length;
 
   return (
     <div className="min-h-screen p-6 md:p-10 bg-slate-50 space-y-8 animate-in fade-in duration-500">
+      <SortFilterModal
+        isOpen={isFilterModalOpen}
+        onClose={() => setIsFilterModalOpen(false)}
+        title="Sort & Filter Penerimaan Schedule"
+        subtitle="Sesuaikan tampilan dan urutan dokumen BPB dari Schedule Pengiriman Vendor"
+        sortOptions={[
+          { key: "id", order: "desc", label: "Input Terbaru (Default)", icon: Calendar },
+          { key: "id", order: "asc", label: "Input Terlama", icon: Calendar },
+          { key: "date", order: "desc", label: "Tanggal Kedatangan Terbaru", icon: Calendar },
+          { key: "date", order: "asc", label: "Tanggal Kedatangan Terlama", icon: Calendar },
+          { key: "reference", order: "asc", label: "No. Referensi BPB (A-Z)", icon: Hash },
+          { key: "supplier_name", order: "asc", label: "Supplier / Vendor (A-Z)", icon: Building2 },
+          { key: "total_qty_ok", order: "desc", label: "Qty OK Tertinggi", icon: TrendingUp },
+          { key: "total_qty_ng", order: "desc", label: "Qty NG Tertinggi", icon: AlertTriangle },
+          { key: "item_count", order: "desc", label: "Jumlah Item Terbanyak", icon: Boxes }
+        ]}
+        sortConfig={sortConfig}
+        onSortChange={(cfg) => { setSortConfig(cfg); setPage(1); }}
+        statusOptions={[
+          { value: "all", label: "Semua Status" },
+          { value: "Pending", label: "Pending Verification" },
+          { value: "Completed", label: "Completed & Stock In" }
+        ]}
+        statusFilter={statusFilter}
+        setStatusFilter={(val) => { setStatusFilter(val); setPage(1); }}
+        monthFilter={monthFilter}
+        setMonthFilter={(val) => { setMonthFilter(val === "all" ? "all" : Number(val)); setPage(1); }}
+        yearFilter={yearFilter}
+        setYearFilter={(val) => { setYearFilter(String(val)); setPage(1); }}
+        onReset={() => {
+          setStatusFilter("all");
+          setMonthFilter("all");
+          setYearFilter("all");
+          setSortConfig({ key: "id", order: "desc" });
+          setPage(1);
+        }}
+      />
       {/* Header Banner */}
       <div className="relative">
         <div className="absolute -inset-1 bg-gradient-to-r from-cyan-600 to-teal-600 rounded-[2rem] blur opacity-15"></div>
@@ -335,22 +405,17 @@ export default function PenerimaanBySchedulePage() {
         </div>
       </div>
 
-      {/* Search Bar */}
-      <div className="bg-white p-4 rounded-3xl shadow-sm border border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
-        <div className="relative flex-1 max-w-md">
-          <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-400" size={18} />
-          <input
-            type="text"
-            placeholder="Cari berdasarkan No BPB, Supplier, atau Catatan..."
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="w-full pl-11 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-2xl text-xs font-medium focus:outline-none focus:ring-2 focus:ring-cyan-500/20 focus:border-cyan-500 transition-all"
-          />
-        </div>
-      </div>
+      {/* Search & Sort/Filter Bar (Matching MRP style) */}
+      <FilterBar
+        searchPlaceholder="Cari berdasarkan No BPB, Supplier, atau Catatan..."
+        searchValue={search}
+        onSearchChange={(v) => { setSearch(v); setPage(1); }}
+        onFilterClick={() => setIsFilterModalOpen(true)}
+        filterBadgeCount={activeFilterCount}
+      />
 
       {/* Table */}
-      <div className="bg-white rounded-3xl shadow-sm border border-slate-100 overflow-hidden">
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden min-h-[380px] flex flex-col">
         {loading ? (
           <div className="py-16 flex flex-col items-center gap-3 animate-pulse">
             <div className="w-8 h-8 border-4 border-cyan-500 border-t-transparent rounded-full animate-spin"></div>
@@ -366,52 +431,56 @@ export default function PenerimaanBySchedulePage() {
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
+            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
               <thead>
-                <tr className="bg-slate-50/80 border-b border-slate-100 text-slate-500 font-bold uppercase tracking-wider">
-                  <th className="py-4 px-6">No. Referensi BPB</th>
-                  <th className="py-4 px-6">Tanggal Kedatangan</th>
-                  <th className="py-4 px-6">Supplier / Vendor</th>
-                  <th className="py-4 px-6 text-center">Jumlah Item</th>
-                  <th className="py-4 px-6 text-right">Qty OK (Stok)</th>
-                  <th className="py-4 px-6 text-right">Qty NG (Cacat)</th>
-                  <th className="py-4 px-6 text-center">Status</th>
-                  <th className="py-4 px-6 text-center">Aksi</th>
+                <tr className="bg-slate-50 text-slate-500 font-bold uppercase tracking-wider">
+                  <th className="py-3.5 px-5 text-center w-14">No</th>
+                  <th className="py-3.5 px-5">No. Referensi BPB</th>
+                  <th className="py-3.5 px-5">Tanggal Kedatangan</th>
+                  <th className="py-3.5 px-5">Supplier / Vendor</th>
+                  <th className="py-3.5 px-5 text-center">Jumlah Item</th>
+                  <th className="py-3.5 px-5 text-right">Qty OK (Stok)</th>
+                  <th className="py-3.5 px-5 text-right">Qty NG (Cacat)</th>
+                  <th className="py-3.5 px-5 text-center">Status</th>
+                  <th className="py-3.5 px-5 text-center">Aksi</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 font-medium text-slate-700">
-                {receipts.map((r) => {
+                {receipts.map((r, idx) => {
                   const isPending = r.status === "Pending";
                   return (
-                    <tr key={r.id} className="hover:bg-slate-50/60 transition-colors">
-                      <td className="py-4 px-6 font-bold text-slate-900 flex items-center gap-2">
+                    <tr key={r.id} className="hover:bg-slate-50/70 transition-colors">
+                      <td className="py-3.5 px-5 text-center font-bold text-slate-500">
+                        {(page - 1) * pageSize + idx + 1}
+                      </td>
+                      <td className="py-3.5 px-5 font-bold text-slate-900 flex items-center gap-2">
                         <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${isPending ? "bg-amber-500 animate-pulse" : "bg-emerald-500"}`}></span>
                         {r.reference}
                       </td>
-                      <td className="py-4 px-6 text-slate-600">
+                      <td className="py-3.5 px-5 text-slate-600">
                         <div className="flex items-center gap-1.5">
                           <Calendar size={14} className="text-slate-400" />
                           <span>{r.date ? new Date(r.date).toLocaleDateString("id-ID", { day: "numeric", month: "long", year: "numeric" }) : "-"}</span>
                         </div>
                       </td>
-                      <td className="py-4 px-6">
+                      <td className="py-3.5 px-5">
                         <div className="flex items-center gap-2">
                           <Building2 size={14} className="text-cyan-600 shrink-0" />
                           <span className="font-bold text-slate-800">{r.supplier_name || "-"}</span>
                         </div>
                       </td>
-                      <td className="py-4 px-6 text-center">
+                      <td className="py-3.5 px-5 text-center">
                         <span className="px-2.5 py-1 bg-slate-100 text-slate-700 font-bold rounded-lg text-[11px]">
                           {r.item_count || 0} Item
                         </span>
                       </td>
-                      <td className="py-4 px-6 text-right font-black text-emerald-600 text-sm">
+                      <td className="py-3.5 px-5 text-right font-black text-emerald-600 text-sm">
                         {Number(r.total_qty_ok ?? r.total_qty ?? 0).toLocaleString("id-ID")} PCS
                       </td>
-                      <td className="py-4 px-6 text-right font-bold text-rose-600">
+                      <td className="py-3.5 px-5 text-right font-bold text-rose-600">
                         {Number(r.total_qty_ng || 0) > 0 ? `${r.total_qty_ng} PCS` : "-"}
                       </td>
-                      <td className="py-4 px-6 text-center">
+                      <td className="py-3.5 px-5 text-center">
                         {isPending ? (
                           <span className="px-3 py-1 rounded-full text-[10px] font-black uppercase tracking-wider bg-amber-100 text-amber-800 border border-amber-200 inline-flex items-center gap-1">
                             <Clock size={12} /> Pending Verification
@@ -422,7 +491,7 @@ export default function PenerimaanBySchedulePage() {
                           </span>
                         )}
                       </td>
-                      <td className="py-4 px-6 text-center">
+                      <td className="py-3.5 px-5 text-center">
                         {isPending ? (
                           <button
                             onClick={() => handleOpenDetailModal(r, "receive")}
@@ -446,6 +515,14 @@ export default function PenerimaanBySchedulePage() {
             </table>
           </div>
         )}
+        <TablePagination
+          page={page}
+          totalPages={totalPages}
+          totalItems={totalItems}
+          pageSize={pageSize}
+          onPageChange={(p) => setPage(p)}
+          onPageSizeChange={(size) => { setPageSize(size); setPage(1); }}
+        />
       </div>
 
       {/* Modal View / Receive */}

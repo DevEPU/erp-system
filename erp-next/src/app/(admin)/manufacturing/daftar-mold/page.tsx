@@ -15,10 +15,14 @@ import {
   Calendar,
   Clock,
   Activity,
-  Layers3
+  Layers3,
+  Hash
 } from "lucide-react";
 import api from "@/lib/api";
 import SearchableSelect from "@/components/ui/SearchableSelect";
+import FilterBar from "@/components/ui/FilterBar";
+import SortFilterModal from "@/components/ui/SortFilterModal";
+import TablePagination from "@/components/ui/TablePagination";
 
 interface Mold {
   id: number;
@@ -66,8 +70,11 @@ export default function DaftarMoldPage() {
   const [plans, setPlans] = useState<Plan[]>([]);
   const [loading, setLoading] = useState(true);
   const [searchQuery, setSearchQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [sortConfig, setSortConfig] = useState<{ key: string; order: "asc" | "desc" }>({ key: "id", order: "desc" });
+  const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
   const [currentPage, setCurrentPage] = useState(1);
-  const [itemsPerPage] = useState(10);
+  const [pageSize, setPageSize] = useState(10);
 
   // Form State
   const [form, setForm] = useState<Omit<Mold, "id">>({
@@ -329,16 +336,34 @@ export default function DaftarMoldPage() {
     }
   };
 
-  // ─── Search & Pagination Math ──────────────────────────────────────────────
-  const filteredMolds = molds.filter(m => 
-    m.code.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    m.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-    (m.description && m.description.toLowerCase().includes(searchQuery.toLowerCase()))
-  );
+  // ─── Search, Filter, Sort & Pagination Math ────────────────────────────────
+  const filteredMolds = molds
+    .filter(m => {
+      const q = searchQuery.toLowerCase();
+      const matchesSearch =
+        !q ||
+        m.code.toLowerCase().includes(q) ||
+        m.name.toLowerCase().includes(q) ||
+        (m.description && m.description.toLowerCase().includes(q)) ||
+        (m.product_names && m.product_names.toLowerCase().includes(q));
+      const matchesStatus =
+        statusFilter === "all" || String(Number(m.is_active)) === statusFilter;
+      return matchesSearch && matchesStatus;
+    })
+    .sort((a, b) => {
+      const dir = sortConfig.order === "asc" ? 1 : -1;
+      if (sortConfig.key === "code") {
+        return a.code.localeCompare(b.code) * dir;
+      }
+      if (sortConfig.key === "name") {
+        return a.name.localeCompare(b.name) * dir;
+      }
+      return ((a.id || 0) - (b.id || 0)) * dir;
+    });
 
   const totalRecords = filteredMolds.length;
-  const startIndex = (currentPage - 1) * itemsPerPage;
-  const paginatedMolds = filteredMolds.slice(startIndex, startIndex + itemsPerPage);
+  const startIndex = (currentPage - 1) * pageSize;
+  const paginatedMolds = filteredMolds.slice(startIndex, startIndex + pageSize);
 
   const getStatusBadge = (isActive: boolean | number) => {
     const active = Number(isActive) === 1;
@@ -463,27 +488,55 @@ export default function DaftarMoldPage() {
       {/* ─── A. LIST VIEW SCREEN ───────────────────────────────────────────── */}
       {view === "list" && activeTab === "data" && (
         <div className="space-y-6">
+          <SortFilterModal
+            isOpen={isFilterModalOpen}
+            onClose={() => setIsFilterModalOpen(false)}
+            title="Sort & Filter Daftar Mold"
+            subtitle="Sesuaikan urutan dan filter status cetakan (mold)"
+            sortOptions={[
+              { key: "id", order: "desc", label: "Terbaru (Default)", icon: Calendar },
+              { key: "id", order: "asc", label: "Terlama", icon: Calendar },
+              { key: "code", order: "asc", label: "Kode Mold (A-Z)", icon: Hash },
+              { key: "code", order: "desc", label: "Kode Mold (Z-A)", icon: Hash },
+              { key: "name", order: "asc", label: "Nama Mold (A-Z)", icon: Layers },
+              { key: "name", order: "desc", label: "Nama Mold (Z-A)", icon: Layers },
+            ]}
+            sortConfig={sortConfig}
+            onSortChange={(cfg) => {
+              setSortConfig(cfg);
+              setCurrentPage(1);
+            }}
+            statusOptions={[
+              { value: "all", label: "Semua Status" },
+              { value: "1", label: "Aktif" },
+              { value: "0", label: "Non-Aktif" },
+            ]}
+            statusFilter={statusFilter}
+            setStatusFilter={(val) => {
+              setStatusFilter(val);
+              setCurrentPage(1);
+            }}
+            onReset={() => {
+              setSortConfig({ key: "id", order: "desc" });
+              setStatusFilter("all");
+              setCurrentPage(1);
+            }}
+          />
+
           {/* Filter search bar */}
-          <div className="bg-white rounded-3xl border border-gray-100 shadow-sm p-4 flex items-center justify-between gap-4">
-            <div className="relative flex-1 max-w-md">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-gray-400" size={16} />
-              <input
-                type="text"
-                placeholder="Cari Kode Mold, Nama, atau Keterangan..."
-                value={searchQuery}
-                onChange={(e) => {
-                  setSearchQuery(e.target.value);
-                  setCurrentPage(1);
-                }}
-                className="w-full pl-12 pr-4 py-3 bg-gray-50 border-none rounded-xl text-sm font-semibold focus:ring-2 focus:ring-indigo-500/20 focus:bg-white outline-none transition-all"
-              />
-            </div>
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-bold text-gray-400 uppercase tracking-widest bg-gray-100 px-3 py-1.5 rounded-xl">
-                Master Data Mold
-              </span>
-            </div>
-          </div>
+          <FilterBar
+            searchPlaceholder="Cari Kode Mold, Nama, Produk, atau Keterangan..."
+            searchValue={searchQuery}
+            onSearchChange={(value) => {
+              setSearchQuery(value);
+              setCurrentPage(1);
+            }}
+            onFilterClick={() => setIsFilterModalOpen(true)}
+            filterBadgeCount={
+              (sortConfig.key !== "id" || sortConfig.order !== "desc" ? 1 : 0) +
+              (statusFilter !== "all" ? 1 : 0)
+            }
+          />
 
           {/* Molds CRUD Table */}
           <div className="bg-white rounded-[2rem] border border-gray-100 shadow-sm overflow-hidden min-h-[300px] flex flex-col">
@@ -491,7 +544,7 @@ export default function DaftarMoldPage() {
               <table className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-gray-100 bg-gray-50/50">
-                    <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-24">ID</th>
+                    <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-16 text-center">No</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-48">Kode Mold</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-64">Nama Mold</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Produk yang Dihasilkan</th>
@@ -514,10 +567,10 @@ export default function DaftarMoldPage() {
                         Tidak Ada Daftar Mold
                       </td>
                     </tr>
-                  ) : paginatedMolds.map((moldItem) => (
+                  ) : paginatedMolds.map((moldItem, idx) => (
                     <tr key={moldItem.id} className="hover:bg-gray-50/60 transition-colors group">
-                      <td className="px-6 py-4.5 font-bold text-gray-400 text-xs">
-                        #{moldItem.id}
+                      <td className="px-6 py-4.5 font-bold text-gray-400 text-xs text-center">
+                        {startIndex + idx + 1}
                       </td>
                       <td className="px-6 py-4.5">
                         <span 
@@ -575,45 +628,17 @@ export default function DaftarMoldPage() {
               </table>
             </div>
 
-            {/* Pagination block */}
-            <div className="p-4 border-t border-gray-100 flex flex-col sm:flex-row justify-between items-center gap-4 bg-gray-50/50">
-              <div className="text-xs font-bold text-gray-400 uppercase tracking-wider">
-                Total Record: {totalRecords}
-              </div>
-              <div className="flex items-center gap-2">
-                <button
-                  onClick={() => setCurrentPage(1)}
-                  disabled={currentPage === 1}
-                  className="px-3 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 rounded-lg text-xs font-bold text-gray-600 uppercase transition-all disabled:opacity-40"
-                >
-                  First
-                </button>
-                <button
-                  onClick={() => setCurrentPage(prev => Math.max(1, prev - 1))}
-                  disabled={currentPage === 1}
-                  className="px-3 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 rounded-lg text-xs font-bold text-gray-600 uppercase transition-all disabled:opacity-40"
-                >
-                  Previous
-                </button>
-                <span className="w-8 h-8 rounded-lg bg-indigo-600 text-white flex items-center justify-center text-xs font-black">
-                  {currentPage}
-                </span>
-                <button
-                  onClick={() => setCurrentPage(prev => (prev * itemsPerPage < totalRecords ? prev + 1 : prev))}
-                  disabled={currentPage * itemsPerPage >= totalRecords}
-                  className="px-3 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 rounded-lg text-xs font-bold text-gray-600 uppercase transition-all disabled:opacity-40"
-                >
-                  Next
-                </button>
-                <button
-                  onClick={() => setCurrentPage(Math.ceil(totalRecords / itemsPerPage))}
-                  disabled={currentPage * itemsPerPage >= totalRecords}
-                  className="px-3 py-1.5 bg-white border border-gray-200 hover:bg-gray-50 rounded-lg text-xs font-bold text-gray-600 uppercase transition-all disabled:opacity-40"
-                >
-                  Last
-                </button>
-              </div>
-            </div>
+            <TablePagination
+              page={currentPage}
+              totalPages={Math.ceil(totalRecords / pageSize)}
+              totalItems={totalRecords}
+              onPageChange={setCurrentPage}
+              pageSize={pageSize}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setCurrentPage(1);
+              }}
+            />
           </div>
         </div>
       )}

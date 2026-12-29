@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const accountingService = require('../services/accountingService');
+const stockService = require('../services/stockService');
 
 // Utility for BigInt serialization
 const serialize = (data) => {
@@ -144,65 +145,15 @@ exports.createAdjustment = async (req, res) => {
                 const unitPrice = Number(item.unit_cost || productInfo.product_price || 0);
                 netValueDelta += difference * unitPrice;
 
-                // 1. Update or Insert warehouse_stocks for target warehouse
-                let wsQuery = 'SELECT id, qty_stock, hpp FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ?';
-                let wsParams = [item.product_id, targetWhId];
-                if (targetSupplierId !== null) {
-                    wsQuery += ' AND (supplier_id = ? OR supplier_id IS NULL)';
-                    wsParams.push(targetSupplierId);
-                } else {
-                    wsQuery += ' AND supplier_id IS NULL';
-                }
-
-                const [stockRows] = await connection.execute(wsQuery, wsParams);
-
-                if (stockRows.length > 0) {
-                    // Update the existing row (prefer matching supplier row if found)
-                    const exactRow = stockRows.find(r => targetSupplierId !== null ? String(r.supplier_id) === String(targetSupplierId) : r.supplier_id === null) || stockRows[0];
-                    await connection.execute(
-                        `UPDATE warehouse_stocks 
-                         SET qty_stock = GREATEST(0, qty_stock + ?), 
-                             supplier_id = COALESCE(supplier_id, ?),
-                             hpp = CASE WHEN hpp = 0 THEN ? ELSE hpp END,
-                             updated_at = NOW() 
-                         WHERE id = ?`,
-                        [difference, targetSupplierId, unitPrice, exactRow.id]
-                    );
-                } else {
-                    await connection.execute(
-                        `INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, hpp, created_at, updated_at)
-                         VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
-                        [item.product_id, targetWhId, targetSupplierId, Math.max(0, difference), unitPrice]
-                    );
-                }
-
-                // 2. Update or Insert product_locations for target warehouse
-                const [locRows] = await connection.execute(
-                    `SELECT id, stock FROM product_locations WHERE product_id = ? AND warehouse_id = ?`,
-                    [item.product_id, targetWhId]
-                );
-
-                if (locRows.length > 0) {
-                    await connection.execute(
-                        `UPDATE product_locations SET stock = GREATEST(0, stock + ?), updated_at = NOW() WHERE id = ?`,
-                        [difference, locRows[0].id]
-                    );
-                } else {
-                    await connection.execute(
-                        `INSERT INTO product_locations (product_id, warehouse_id, aisle, stock, created_at, updated_at)
-                         VALUES (?, ?, 'A1', ?, NOW(), NOW())`,
-                        [item.product_id, targetWhId, Math.max(0, difference)]
-                    );
-                }
-
-                // 3. Update products global stock synchronized to the sum of all warehouse_stocks
-                await connection.execute(
-                    `UPDATE products 
-                     SET product_quantity = (SELECT COALESCE(SUM(qty_stock), 0) FROM warehouse_stocks WHERE product_id = ?),
-                         updated_at = NOW() 
-                     WHERE id = ?`,
-                    [item.product_id, item.product_id]
-                );
+                const cond = item.stock_condition || 'OK';
+                await stockService.adjustWarehouseStock(connection, {
+                    productId: item.product_id,
+                    warehouseId: targetWhId,
+                    qty: difference,
+                    condition: cond,
+                    supplierId: targetSupplierId,
+                    hpp: unitPrice > 0 ? unitPrice : null
+                });
             }
         }
 

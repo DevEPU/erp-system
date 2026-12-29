@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const accountingService = require('../services/accountingService');
+const stockService = require('../services/stockService');
 
 const cleanBody = (body) => {
     const data = { ...body };
@@ -343,32 +344,74 @@ const retur_penjualan = {
             const finalStatus = status || 'Posted';
             const totalRet = accountingService.round2(finalItems.reduce((s, it) => s + accountingService.toNum(it.qty_returned || 0) * accountingService.toNum(it.price || 0), 0));
             const [h] = await conn.query(
-                `INSERT INTO retur_penjualan (reference, customer_id, invoice_reference, return_date, reason, total_amount, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,NOW(),NOW())`,
+                `INSERT INTO retur_penjualan (reference, customer_id, invoice_reference, return_date, reason, total_amount, status, created_at, updated_at) VALUES (?,?,?,?,?,?,?,NOW(),NOW())`,
                 [reference, customer_id||null, invoice_reference||null, return_date||accountingService.formatDate(new Date()), reason||null, totalRet, finalStatus]
             );
             const retid = h.insertId;
+            let totalHppReversal = 0;
+            const retCond = req.body.stock_condition || 'Quarantine';
             for (const it of finalItems) {
+                const qRet = accountingService.toNum(it.qty_returned || 0);
                 await conn.query(
                     `INSERT INTO retur_penjualan_details (retur_id, product_id, product_name, product_code, product_unit, qty_returned, price, sub_total, created_at) VALUES (?,?,?,?,?,?,?,?,NOW())`,
-                    [retid, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, it.qty_returned||0, it.price||0, (it.qty_returned||0)*(it.price||0)]
+                    [retid, it.product_id||null, it.product_name, it.product_code||null, it.product_unit||null, qRet, it.price||0, qRet*(it.price||0)]
                 );
+                if (it.product_id && qRet > 0 && String(finalStatus).toLowerCase() !== 'cancelled') {
+                    const itCond = it.stock_condition || retCond;
+                    const unitCost = await stockService.resolveProductUnitCost(conn, it.product_id, 3);
+                    totalHppReversal += accountingService.round2(qRet * unitCost);
+                    await stockService.adjustWarehouseStock(conn, {
+                        productId: it.product_id,
+                        warehouseId: 3,
+                        qty: qRet,
+                        condition: itCond,
+                        hpp: unitCost
+                    });
+                    if (itCond === 'NG' || itCond === 'Quarantine') {
+                        await stockService.createLinkedNgRecord(conn, {
+                            productId: it.product_id,
+                            warehouseId: 3,
+                            qty: qRet,
+                            condition: itCond,
+                            sourceType: 'Customer_Claim',
+                            sourceId: retid,
+                            actionTaken: 'Sent_To_Crusher',
+                            reason: reason || `Retur Penjualan NG ${reference}`,
+                            processedBy: req.user?.name || 'Admin Penjualan',
+                            userId: req.user?.id || 1,
+                            addStockToWarehouse: false
+                        });
+                    }
+                }
             }
-            if (totalRet > 0 && String(finalStatus).toLowerCase() !== 'cancelled') {
+            if ((totalRet > 0 || totalHppReversal > 0) && String(finalStatus).toLowerCase() !== 'cancelled') {
                 const retCoa = await accountingService.resolveCoaId(conn, null, 'retur_penjualan', '41100');
                 const arCoa = await accountingService.resolveCoaId(conn, null, 'piutang_usaha', '11300');
-                const posted = await accountingService.postJournal(conn, {
-                    reference: `JV/${reference}`,
-                    date: return_date || new Date(),
-                    description: `Retur Penjualan ${reference} (${invoice_reference || '-'})`,
-                    sourceType: 'retur_penjualan',
-                    sourceId: retid,
-                    journalType: 'AUTO',
-                    lines: [
-                        { account_id: retCoa, debit: totalRet, credit: 0, description: `Retur Penjualan ${reference}` },
-                        { account_id: arCoa, debit: 0, credit: totalRet, description: `Pengurangan Piutang Retur ${reference}` }
-                    ]
-                });
-                await conn.query(`UPDATE retur_penjualan SET journal_id = ? WHERE id = ?`, [posted?.journalId || null, retid]);
+                const jLines = [];
+                if (totalRet > 0) {
+                    jLines.push({ account_id: retCoa, debit: totalRet, credit: 0, description: `Retur Penjualan ${reference}` });
+                    jLines.push({ account_id: arCoa, debit: 0, credit: totalRet, description: `Pengurangan Piutang Retur ${reference}` });
+                }
+                if (totalHppReversal > 0) {
+                    const fgCoa = await accountingService.resolveCoaId(conn, null, 'persediaan_fg', '11420');
+                    const hppCoa = await accountingService.resolveCoaId(conn, null, 'hpp', '51000');
+                    if (fgCoa && hppCoa) {
+                        jLines.push({ account_id: fgCoa, debit: totalHppReversal, credit: 0, description: `Penerimaan Retur ke Persediaan FG ${reference}` });
+                        jLines.push({ account_id: hppCoa, debit: 0, credit: totalHppReversal, description: `Pembalikan HPP Retur ${reference}` });
+                    }
+                }
+                if (jLines.length >= 2) {
+                    const posted = await accountingService.postJournal(conn, {
+                        reference: `JV/${reference}`,
+                        date: return_date || new Date(),
+                        description: `Retur Penjualan ${reference} (${invoice_reference || '-'})`,
+                        sourceType: 'retur_penjualan',
+                        sourceId: retid,
+                        journalType: 'AUTO',
+                        lines: jLines
+                    });
+                    await conn.query(`UPDATE retur_penjualan SET journal_id = ? WHERE id = ?`, [posted?.journalId || null, retid]);
+                }
             }
             await conn.commit();
             res.status(201).json({ success: true, id: retid, reference });

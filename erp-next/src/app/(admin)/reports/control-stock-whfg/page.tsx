@@ -10,6 +10,7 @@ interface StockRow {
   product_name: string;
   product_code: string;
   current_stock: number;
+  ng_quarantine_stock?: number;
   min_qty: number;
   max_qty: number;
   [key: string]: any;
@@ -45,6 +46,7 @@ export default function ControlStockWHFGPage() {
 
   const lowStockCount = data.filter(r => r.current_stock > 0 && r.min_qty > 0 && r.current_stock < r.min_qty).length;
   const outOfStockCount = data.filter(r => r.current_stock <= 0).length;
+  const totalNgQuarantine = data.reduce((s, r) => s + Number(r.ng_quarantine_stock || 0), 0);
 
   return (
     <div className="min-h-[85vh] flex flex-col p-4 md:p-8 space-y-6 animate-in fade-in duration-500 bg-[#f8fafc]">
@@ -84,7 +86,11 @@ export default function ControlStockWHFGPage() {
           <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-gray-500 to-gray-600 flex items-center justify-center"><AlertTriangle size={18} className="text-white" /></div>
           <div><p className="text-lg font-black text-gray-900">{outOfStockCount}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Out of Stock</p></div>
         </div>
-        <div className="col-span-2 bg-white rounded-2xl border border-gray-100 p-4">
+        <div className="bg-white rounded-2xl border border-gray-100 p-4 flex items-center gap-3 cursor-pointer hover:border-rose-200 transition" onClick={() => router.push("/persediaan-barang/customer-claim-fg")}>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 flex items-center justify-center"><AlertTriangle size={18} className="text-white" /></div>
+          <div><p className="text-lg font-black text-rose-700">{totalNgQuarantine.toLocaleString("id-ID")}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">NG / Karantina WHFG</p></div>
+        </div>
+        <div className="bg-white rounded-2xl border border-gray-100 p-4">
           <p className="text-[10px] font-black text-gray-500 uppercase mb-2">Legend</p>
           <div className="flex flex-wrap gap-2 text-[10px] font-bold">
             <span className="px-2 py-1 rounded bg-emerald-50 text-emerald-700">Normal (Min ≤ Stok ≤ Max)</span>
@@ -106,6 +112,8 @@ export default function ControlStockWHFGPage() {
               <thead>
                 <tr className="bg-emerald-50 border-b border-emerald-100">
                   <th className="sticky left-0 bg-emerald-50 z-10 px-3 py-3 text-left font-black text-emerald-700 uppercase text-[10px] min-w-[180px]">Part Name</th>
+                  <th className="px-2 py-3 text-center font-bold text-emerald-700 min-w-[60px]">OK</th>
+                  <th className="px-2 py-3 text-center font-bold text-rose-600 min-w-[60px]">NG/Hold</th>
                   <th className="px-2 py-3 text-center font-bold text-emerald-600 min-w-[50px]">Min</th>
                   <th className="px-2 py-3 text-center font-bold text-emerald-600 min-w-[50px]">Max</th>
                   {Array.from({ length: days }, (_, i) => (
@@ -119,6 +127,10 @@ export default function ControlStockWHFGPage() {
                     <td className="sticky left-0 bg-white z-10 px-3 py-2 font-bold text-gray-800 truncate max-w-[180px]" title={row.product_name}>
                       {row.product_name}
                       <span className="block text-[9px] text-gray-400">{row.product_code}</span>
+                    </td>
+                    <td className="px-2 py-2 text-center font-black text-emerald-700">{Number(row.current_stock).toLocaleString("id-ID")}</td>
+                    <td className="px-2 py-2 text-center font-bold text-rose-600">
+                      {Number(row.ng_quarantine_stock || 0) > 0 ? Number(row.ng_quarantine_stock).toLocaleString("id-ID") : "-"}
                     </td>
                     <td className="px-2 py-2 text-center font-bold text-sky-600">{Number(row.min_qty).toLocaleString("id-ID")}</td>
                     <td className="px-2 py-2 text-center font-bold text-sky-600">{Number(row.max_qty).toLocaleString("id-ID")}</td>

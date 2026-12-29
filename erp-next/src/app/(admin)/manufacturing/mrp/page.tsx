@@ -153,6 +153,7 @@ export default function MRPPage() {
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [warehouseFilter, setWarehouseFilter] = useState<string>("all");
   const [selectedMonthFilter, setSelectedMonthFilter] = useState<number | "all">("all");
   const [yearFilter, setYearFilter] = useState<string>("all");
   const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
@@ -869,6 +870,10 @@ export default function MRPPage() {
   const filteredAndSortedMRPs = useMemo(() => {
     let result = mrps.filter((m) => {
       if (statusFilter !== "all" && m.status !== statusFilter) return false;
+      if (warehouseFilter !== "all") {
+        const mrpWh = m.warehouse_id ? String(m.warehouse_id) : "";
+        if (mrpWh !== String(warehouseFilter)) return false;
+      }
       if (selectedMonthFilter !== "all") {
         const dateStr = m.time_frame_start || m.created_at;
         const itemDate = dateStr ? new Date(dateStr) : null;
@@ -897,10 +902,11 @@ export default function MRPPage() {
       bVal = String(bVal || "").toLowerCase();
       return sortConfig.order === "asc" ? (aVal > bVal ? 1 : -1) : (aVal < bVal ? 1 : -1);
     });
-  }, [mrps, statusFilter, selectedMonthFilter, yearFilter, sortConfig]);
+  }, [mrps, statusFilter, warehouseFilter, selectedMonthFilter, yearFilter, sortConfig]);
 
   const activeFilterCount = [
     statusFilter !== "all",
+    warehouseFilter !== "all",
     selectedMonthFilter !== "all",
     yearFilter !== "all",
     sortConfig.key !== "id" || sortConfig.order !== "desc"
@@ -1020,6 +1026,7 @@ export default function MRPPage() {
         setYearFilter={(val) => setYearFilter(String(val))}
         onReset={() => {
           setStatusFilter("all");
+          setWarehouseFilter("all");
           setSelectedMonthFilter("all");
           setYearFilter("all");
           setSortConfig({ key: "id", order: "desc" });
@@ -1173,6 +1180,21 @@ export default function MRPPage() {
                   </button>
                 ))}
               </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <select
+                  value={warehouseFilter}
+                  onChange={(e) => { setWarehouseFilter(e.target.value); setPage(1); }}
+                  className="px-3 py-2 bg-white border border-slate-200 rounded-xl text-xs font-bold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500/20"
+                  title="Filter MRP berdasarkan gudang pengecekan stok"
+                >
+                  <option value="all">Semua Gudang</option>
+                  {warehouses.map((w: any) => (
+                    <option key={w.value} value={String(w.value)}>
+                      {w.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
             </div>
 
             <FilterBar
@@ -1252,7 +1274,12 @@ export default function MRPPage() {
                           </td>
                           <td className="px-5 py-3.5">
                             <div className="font-semibold text-slate-800 text-sm">{item.customer_name || "-"}</div>
-                            <div className="text-xs text-slate-400">{item.warehouse_name ? `Gudang: ${item.warehouse_name}` : "Gudang Material"}</div>
+                            <div className="text-xs text-slate-400">
+                              Cek Stok: <span className="font-semibold text-slate-600">{item.warehouse_name || "Semua Gudang"}</span>
+                            </div>
+                            <div className="text-[10px] font-bold text-emerald-700">
+                              Stok Masuk: Gudang Incoming (MATKOM)
+                            </div>
                           </td>
                           <td className="px-5 py-3.5 text-xs font-medium text-slate-700">
                             {item.time_frame_start ? `${item.time_frame_start.split("T")[0]} s.d. ${item.time_frame_end ? item.time_frame_end.split("T")[0] : '-'}` : "-"}
@@ -1486,8 +1513,11 @@ export default function MRPPage() {
                 <span className="font-bold text-slate-900 text-sm">{selectedMRP.customer_name || "-"}</span>
               </div>
               <div>
-                <span className="text-slate-400 font-semibold block">Gudang Target Stok</span>
-                <span className="font-bold text-slate-900 text-sm">{selectedMRP.warehouse_name || "Gudang Material"}</span>
+                <span className="text-slate-400 font-semibold block">Filter Gudang Cek Stok</span>
+                <span className="font-bold text-slate-900 text-sm">{selectedMRP.warehouse_name || "Semua Gudang"}</span>
+                <span className="text-[10px] font-bold text-emerald-700 block mt-0.5">
+                  Stok Masuk: Gudang Incoming (MATKOM)
+                </span>
               </div>
               <div>
                 <span className="text-slate-400 font-semibold block">PIC Perencana (Planner)</span>
@@ -1746,6 +1776,7 @@ export default function MRPPage() {
                       <th className="px-4 py-3 text-left min-w-[270px]">Vendor Name</th>
                       <th className="px-3 py-3 text-center whitespace-nowrap min-w-[110px] font-bold text-emerald-700 bg-emerald-50/30">Kuota (%)</th>
                       <th className="px-3 py-3 text-right whitespace-nowrap min-w-[100px] w-24">ORD</th>
+                      <th className="px-3 py-3 text-center whitespace-nowrap min-w-[105px] text-indigo-700 bg-indigo-50/40 font-bold">Packaging</th>
                       {selectedMRP && (Number(selectedMRP.revision_number || 0) > 0 || selectedMRP.parent_mrp_id) ? (
                         <>
                           <th className="px-3 py-3 text-right whitespace-nowrap min-w-[90px] bg-slate-100/80 text-slate-700 font-bold">MRP 1 Total</th>
@@ -1944,6 +1975,22 @@ export default function MRPPage() {
                               <span className="font-bold text-slate-800 whitespace-nowrap">{ord.toLocaleString()}</span>
                             )}
                           </td>
+                          <td className="px-3 py-3 text-center whitespace-nowrap bg-indigo-50/20">
+                            {(() => {
+                              const clsLower = (item.class_type || "").toLowerCase();
+                              const isMaterial = clsLower.includes("raw material") || (item.product_unit || "").toUpperCase() === "KG";
+                              const packUnit = isMaterial ? "KG" : "PCS";
+                              return pcsPerPack > 1 ? (
+                                <span className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold ${isMaterial ? "bg-amber-50 text-amber-800 border-amber-200" : "bg-indigo-50 text-indigo-700 border-indigo-200"}`}>
+                                  {pcsPerPack.toLocaleString("id-ID")} {packUnit} / Pack
+                                </span>
+                              ) : (
+                                <span className="text-[10px] text-slate-400 font-semibold">
+                                  1 {packUnit}
+                                </span>
+                              );
+                            })()}
+                          </td>
                           {selectedMRP && (Number(selectedMRP.revision_number || 0) > 0 || selectedMRP.parent_mrp_id) ? (
                             <>
                               {/* MRP 1 Total */}
@@ -1967,7 +2014,9 @@ export default function MRPPage() {
                                 <div className="flex flex-col items-end gap-0.5">
                                   <span className="font-bold text-blue-700 whitespace-nowrap">{mrpQty.toLocaleString()}</span>
                                   {(item.pcs_per_pack || 1) > 1 && (
-                                    <span className="text-[9px] text-slate-400 font-semibold">pack={item.pcs_per_pack}</span>
+                                    <span className="text-[9px] text-slate-400 font-semibold">
+                                      pack={item.pcs_per_pack} {((item.class_type || "").toLowerCase().includes("raw material") || (item.product_unit || "").toUpperCase() === "KG") ? "KG" : "PCS"}
+                                    </span>
                                   )}
                                 </div>
                               </td>
@@ -1998,7 +2047,9 @@ export default function MRPPage() {
                                 <div className="flex flex-col items-end gap-0.5">
                                   <span className="font-bold text-blue-700 whitespace-nowrap">{mrpQty.toLocaleString()}</span>
                                   {(item.pcs_per_pack || 1) > 1 && (
-                                    <span className="text-[9px] text-slate-400 font-semibold">pack={item.pcs_per_pack}</span>
+                                    <span className="text-[9px] text-slate-400 font-semibold">
+                                      pack={item.pcs_per_pack} {((item.class_type || "").toLowerCase().includes("raw material") || (item.product_unit || "").toUpperCase() === "KG") ? "KG" : "PCS"}
+                                    </span>
                                   )}
                                 </div>
                               </td>
@@ -2759,14 +2810,19 @@ export default function MRPPage() {
               )}
 
               {/* Warehouse Target */}
-              <div className="space-y-1">
-                <label className="font-semibold text-slate-700">Gudang Target Pengecekan Stok</label>
+              <div className="space-y-1.5">
+                <label className="font-semibold text-slate-700">Filter Gudang Pengecekan Stok</label>
                 <SearchableSelect
-                  options={warehouses}
-                  placeholder="Pilih Gudang (Default: Semua Gudang)..."
+                  options={[{ value: "", label: "Semua Gudang" }, ...warehouses]}
+                  placeholder="Semua Gudang..."
                   value={selectedWarehouseId}
-                  onChange={(val) => setSelectedWarehouseId(val)}
+                  onChange={(val) => setSelectedWarehouseId(val ? String(val) : "")}
                 />
+                <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-semibold text-emerald-800 leading-snug">
+                  <strong>Stok Masuk Tetap ke Gudang Incoming (MATKOM).</strong>{" "}
+                  Perhitungan otomatis memakai <strong>stok sisa kondisi OK</strong> dan{" "}
+                  <strong>tidak mengganggu stok yang sedang digunakan untuk WO / MPP aktif</strong>.
+                </div>
               </div>
 
               {/* Date Ranges */}

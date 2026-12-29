@@ -257,28 +257,80 @@ export default function ApprovalList({
             </div>
           );
         } else if (type === "inv_change") {
-          title = entity.product_name || `Perubahan Master Data #${entity.id}`;
-          amountLabel = "Kode Part / Produk";
-          amount = entity.product_code || entity.part_number || "-";
-          showCurrencyPrefix = false;
+          const isNewProduct =
+            !entity.old_data &&
+            !entity.change_data &&
+            (item.type_metadata?.target_table === "products" ||
+              item.approval_code === "MDP" ||
+              item.approval_code === "INV_NEW" ||
+              !entity.request_number);
 
-          subtitle = (
-            <div className="flex flex-col gap-1.5">
-              <div className="flex items-center gap-2 flex-wrap">
-                <span className="text-[10px] font-black text-teal-700 bg-teal-50 px-2.5 py-1 rounded-lg border border-teal-200 uppercase tracking-wider">
-                  {entity.request_number || `#PCR-${entity.id}`}
-                </span>
-                <span className="text-xs text-gray-500 font-bold">
-                  Status: <span className="text-amber-600 font-extrabold">{entity.status || "Pending"}</span>
-                </span>
-              </div>
-              {entity.reason && (
-                <div className="text-xs text-gray-600 bg-gray-50/80 px-3 py-1.5 rounded-xl border border-gray-100 max-w-lg italic font-medium">
-                  &ldquo;{entity.reason}&rdquo;
+          if (isNewProduct) {
+            const buyPrice = Number(
+              entity.buy_price_l1 ?? entity.purchase_price ?? entity.product_price ?? 0,
+            );
+            title = entity.product_name || `Produk Baru #${entity.id}`;
+            amountLabel = "Harga Beli";
+            amount = buyPrice.toLocaleString("id-ID", { maximumFractionDigits: 0 });
+            showCurrencyPrefix = true;
+
+            const whNames = Array.isArray(entity.warehouses)
+              ? entity.warehouses.map((w: any) => w.warehouse_name || w.warehouse_code).filter(Boolean)
+              : [];
+
+            subtitle = (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[10px] font-black text-emerald-700 bg-emerald-50 px-2.5 py-0.5 rounded-lg border border-emerald-200 uppercase tracking-wider">
+                    Produk Baru ({item.type_metadata?.approval_code || item.approval_code || "MDP"})
+                  </span>
+                  {entity.product_code && (
+                    <span className="text-[10px] font-mono font-bold text-gray-600 bg-gray-100 px-2 py-0.5 rounded border border-gray-200">
+                      {entity.product_code}
+                    </span>
+                  )}
+                  {entity.category_name && (
+                    <span className="text-[10px] font-bold text-indigo-700 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-100">
+                      {entity.category_name}
+                    </span>
+                  )}
+                  <span className="text-xs text-gray-500 font-bold">
+                    Status: <span className="text-amber-600 font-extrabold">{entity.status || "Waiting for Approval"}</span>
+                  </span>
                 </div>
-              )}
-            </div>
-          );
+                <div className="flex flex-wrap items-center gap-3 text-xs text-gray-500">
+                  <span>Supplier: <strong className="text-gray-700">{entity.supplier_name || "-"}</strong></span>
+                  {whNames.length > 0 && (
+                    <span>• Gudang: <strong className="text-gray-700">{whNames.join(", ")}</strong></span>
+                  )}
+                  <span>• {entity.is_multi_supplier ? `Multi Supplier (${entity.product_suppliers?.length})` : "Single Supplier"}</span>
+                </div>
+              </div>
+            );
+          } else {
+            title = entity.product_name || `Perubahan Master Data #${entity.id}`;
+            amountLabel = "Kode Part / Produk";
+            amount = entity.product_code || entity.part_number || "-";
+            showCurrencyPrefix = false;
+
+            subtitle = (
+              <div className="flex flex-col gap-1.5">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-[10px] font-black text-teal-700 bg-teal-50 px-2.5 py-1 rounded-lg border border-teal-200 uppercase tracking-wider">
+                    {entity.request_number || `#PCR-${entity.id}`}
+                  </span>
+                  <span className="text-xs text-gray-500 font-bold">
+                    Status: <span className="text-amber-600 font-extrabold">{entity.status || "Pending"}</span>
+                  </span>
+                </div>
+                {entity.reason && (
+                  <div className="text-xs text-gray-600 bg-gray-50/80 px-3 py-1.5 rounded-xl border border-gray-100 max-w-lg italic font-medium">
+                    &ldquo;{entity.reason}&rdquo;
+                  </div>
+                )}
+              </div>
+            );
+          }
         } else if (type === "mpp" || type.toLowerCase() === "mpp") {
           const isChangeReq = Boolean(entity.pro_id && entity.request_number);
           const isEmergency = Boolean(entity.is_emergency) || item.request_mode === "post_approval";

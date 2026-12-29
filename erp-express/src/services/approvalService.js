@@ -4,7 +4,7 @@ const requestContext = require('./requestContext');
 // Schema cache for safe identifier validation (prevents SQL injection in dynamic table/column lookups)
 let schemaCache = null;
 let schemaCacheTimestamp = 0;
-const SCHEMA_CACHE_TTL_MS = 60 * 1000;
+const SCHEMA_CACHE_TTL_MS = 10 * 60 * 1000;
 
 class ApprovalService {
     async getSchemaMap(connection) {
@@ -28,6 +28,11 @@ class ApprovalService {
         schemaCache = map;
         schemaCacheTimestamp = now;
         return map;
+    }
+
+    invalidateSchemaCache() {
+        schemaCache = null;
+        schemaCacheTimestamp = 0;
     }
 
     async isValidTableColumn(connection, tableName, columnName) {
@@ -578,7 +583,8 @@ class ApprovalService {
                 supplier_id, is_asset, is_mandatory, product_note, min_qty, max_qty, min_order, pcs_per_pack,
                 product_type, bom_code, units, locations, part_number, tax_item_code,
                 brand, barcode, hsn_sat_code, purchase_price, weight_kg, volume_m3,
-                shelf_life_days, lead_time_days, valuation_method, product_suppliers
+                shelf_life_days, lead_time_days, valuation_method,
+                std_packaging_qty, std_packaging_unit, product_suppliers
             } = changeData;
 
             if (product_code === "" || (typeof product_code === 'string' && product_code.trim() === "")) {
@@ -618,6 +624,8 @@ class ApprovalService {
                     shelf_life_days = COALESCE(?, shelf_life_days),
                     lead_time_days = COALESCE(?, lead_time_days),
                     valuation_method = COALESCE(?, valuation_method),
+                    std_packaging_qty = COALESCE(?, std_packaging_qty),
+                    std_packaging_unit = ?,
                     updated_at = NOW()
                 WHERE id = ?`,
                 [
@@ -647,6 +655,8 @@ class ApprovalService {
                     shelf_life_days !== undefined ? shelf_life_days : null,
                     lead_time_days !== undefined ? lead_time_days : null,
                     valuation_method || 'AVCO',
+                    std_packaging_qty !== undefined ? (Number(std_packaging_qty) || 0) : null,
+                    std_packaging_unit ? String(std_packaging_unit).trim().toUpperCase() : null,
                     productId
                 ]
             );

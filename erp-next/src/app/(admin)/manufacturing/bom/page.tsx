@@ -35,9 +35,11 @@ import {
   X,
   Factory,
   FileSpreadsheet,
+  Hash,
 } from "lucide-react";
 import api from "@/lib/api";
 import FilterBar from "@/components/ui/FilterBar";
+import SortFilterModal from "@/components/ui/SortFilterModal";
 import TablePagination from "@/components/ui/TablePagination";
 import PrintButton from "@/components/ui/PrintButton";
 
@@ -103,9 +105,9 @@ export default function BOMPage() {
 
   // Sorting & Filtering States
   const [isFilterModalOpen, setIsFilterModalOpen] = useState(false);
-  const [sortBy, setSortBy] = useState<"newest" | "bom_name_asc" | "bom_name_desc" | "bom_code_asc" | "bom_code_desc">("newest");
-  const [filterStatus, setFilterStatus] = useState<"all" | "Aktif" | "Non-Aktif">("all");
-  const [filterType, setFilterType] = useState<"all" | "Manufacturing" | "Kit / Dismantling" | "Engineering">("all");
+  const [sortConfig, setSortConfig] = useState<{ key: string; order: "asc" | "desc" }>({ key: "id", order: "desc" });
+  const [filterStatus, setFilterStatus] = useState<string>("all");
+  const [filterType, setFilterType] = useState<string>("all");
 
   // Form State
   const [autoNumber, setAutoNumber] = useState("BOM001");
@@ -159,7 +161,7 @@ export default function BOMPage() {
   // ─── Initial Side Effects ──────────────────────────────────────────────────
   useEffect(() => {
     fetchBOMs();
-  }, [searchQuery, currentPage, itemsPerPage, sortBy, filterStatus, filterType]);
+  }, [searchQuery, currentPage, itemsPerPage, sortConfig, filterStatus, filterType]);
 
   useEffect(() => {
     if (view === "form") {
@@ -188,19 +190,14 @@ export default function BOMPage() {
 
       // Apply Sorting
       allBoms.sort((a: any, b: any) => {
-        if (sortBy === "bom_name_asc") {
-          return (a.bom_name || "").localeCompare(b.bom_name || "");
+        const { key, order } = sortConfig;
+        if (key === "id" || key === "total_cost" || key === "item_count") {
+          const diff = Number(a[key] || 0) - Number(b[key] || 0);
+          return order === "asc" ? diff : -diff;
         }
-        if (sortBy === "bom_name_desc") {
-          return (b.bom_name || "").localeCompare(a.bom_name || "");
-        }
-        if (sortBy === "bom_code_asc") {
-          return (a.bom_code || "").localeCompare(b.bom_code || "");
-        }
-        if (sortBy === "bom_code_desc") {
-          return (b.bom_code || "").localeCompare(a.bom_code || "");
-        }
-        return Number(b.id || 0) - Number(a.id || 0);
+        const aStr = String(a[key] || "").toLowerCase();
+        const bStr = String(b[key] || "").toLowerCase();
+        return order === "asc" ? aStr.localeCompare(bStr) : bStr.localeCompare(aStr);
       });
 
       setTotalBoms(allBoms.length);
@@ -921,19 +918,60 @@ export default function BOMPage() {
       {/* ─── A. LISTING VIEW SCREEN ────────────────────────────────────────── */}
       {view === "list" && (
         <div className="space-y-6">
+          <SortFilterModal
+            isOpen={isFilterModalOpen}
+            onClose={() => setIsFilterModalOpen(false)}
+            title="Sort & Filter Bill of Materials"
+            subtitle="Sesuaikan urutan dan filter daftar formula BOM"
+            sortOptions={[
+              { key: "id", order: "desc", label: "Terbaru (Default)", icon: Calendar },
+              { key: "id", order: "asc", label: "Terlama", icon: Calendar },
+              { key: "bom_name", order: "asc", label: "Nama Formula (A-Z)", icon: FileText },
+              { key: "bom_name", order: "desc", label: "Nama Formula (Z-A)", icon: FileText },
+              { key: "bom_code", order: "asc", label: "Kode BOM (A-Z)", icon: Hash },
+              { key: "bom_code", order: "desc", label: "Kode BOM (Z-A)", icon: Hash },
+              { key: "total_cost", order: "desc", label: "Est. HPP / Unit Tertinggi", icon: DollarSign },
+              { key: "total_cost", order: "asc", label: "Est. HPP / Unit Terendah", icon: DollarSign },
+              { key: "item_count", order: "desc", label: "Jumlah Komponen Terbanyak", icon: Layers },
+            ]}
+            sortConfig={sortConfig}
+            onSortChange={(cfg) => {
+              setSortConfig(cfg);
+              setCurrentPage(1);
+            }}
+            statusOptions={[
+              { value: "all", label: "Semua Status" },
+              { value: "Aktif", label: "Aktif" },
+              { value: "Non-Aktif", label: "Non-Aktif" },
+            ]}
+            statusFilter={filterStatus}
+            setStatusFilter={(val) => {
+              setFilterStatus(val);
+              setCurrentPage(1);
+            }}
+            onReset={() => {
+              setSortConfig({ key: "id", order: "desc" });
+              setFilterStatus("all");
+              setFilterType("all");
+              setCurrentPage(1);
+            }}
+          />
+
           <div className="flex flex-col md:flex-row gap-4">
-            <div className="w-full md:w-32">
+            <div className="w-full md:w-52">
               <select
-                value={itemsPerPage}
+                value={filterType}
                 onChange={(e) => {
-                  setItemsPerPage(Number(e.target.value));
+                  setFilterType(e.target.value);
                   setCurrentPage(1);
                 }}
-                className="w-full px-4 py-4 bg-white rounded-[2rem] border border-gray-100 shadow-sm focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all font-bold text-gray-700 appearance-none text-center h-full cursor-pointer"
+                className="w-full px-4 py-4 bg-white rounded-[2rem] border border-gray-100 shadow-sm focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all font-bold text-gray-700 text-xs h-full cursor-pointer"
+                title="Filter berdasarkan Tipe BOM"
               >
-                <option value={10}>10</option>
-                <option value={20}>20</option>
-                <option value={50}>50</option>
+                <option value="all">Semua Tipe BOM</option>
+                <option value="Manufacturing">Manufacturing</option>
+                <option value="Kit / Dismantling">Kit / Dismantling</option>
+                <option value="Engineering">Engineering</option>
               </select>
             </div>
             <div className="flex-1">
@@ -946,8 +984,8 @@ export default function BOMPage() {
                 }}
                 onFilterClick={() => setIsFilterModalOpen(true)}
                 filterBadgeCount={
-                  (sortBy !== "newest" ? 1 : 0) + 
-                  (filterStatus !== "all" ? 1 : 0) + 
+                  (sortConfig.key !== "id" || sortConfig.order !== "desc" ? 1 : 0) +
+                  (filterStatus !== "all" ? 1 : 0) +
                   (filterType !== "all" ? 1 : 0)
                 }
               />
@@ -1069,7 +1107,7 @@ export default function BOMPage() {
                             title="Duplikat Formula BOM"
                           >
                             <Copy size={12} />
-                            <span>Copy</span>
+                            <span>Duplicate</span>
                           </button>
 
                           {/* Edit Button */}
@@ -1728,7 +1766,7 @@ export default function BOMPage() {
                                   </div>
                                 </div>
                               </td>
-                              <td className="px-4 py-3 text-center font-bold">{netQty.toFixed(4)} {item.unit}</td>
+                              <td className="px-4 py-3 text-center font-bold">{Number.isInteger(netQty) ? netQty.toLocaleString("id-ID") : parseFloat(netQty.toFixed(4)).toString()} {item.unit}</td>
                               <td className="px-4 py-3 text-right font-semibold">Rp {price.toLocaleString("id-ID")}</td>
                               <td className="px-4 py-3 text-right font-black text-emerald-700">Rp {lineTotal.toLocaleString("id-ID", { minimumFractionDigits: 2 })}</td>
                             </tr>
@@ -1740,22 +1778,38 @@ export default function BOMPage() {
                 </div>
 
                 {/* HPP Summary Rollup Footer */}
-                <div className="bg-gray-900 text-white rounded-2xl p-5 space-y-3">
-                  <div className="flex justify-between items-center text-xs text-gray-300">
-                    <span>Biaya Tenaga Kerja (Labor):</span>
-                    <span className="font-bold">Rp {Number(selectedBomDetail?.labor_cost || 0).toLocaleString("id-ID", { minimumFractionDigits: 2 })}</span>
-                  </div>
-                  <div className="flex justify-between items-center text-xs text-gray-300">
-                    <span>Biaya Overhead Pabrik:</span>
-                    <span className="font-bold">Rp {Number(selectedBomDetail?.overhead_cost || 0).toLocaleString("id-ID", { minimumFractionDigits: 2 })}</span>
-                  </div>
-                  <div className="border-t border-gray-800 pt-3 flex justify-between items-center text-sm font-black text-white">
-                    <span>TOTAL ESTIMASI HPP FORMULA:</span>
-                    <span className="text-xl text-emerald-400">
-                      Rp {Number(selectedBomDetail?.total_cost || 0).toLocaleString("id-ID", { minimumFractionDigits: 2 })} / {selectedBomDetail?.finished_good_unit || "Unit"}
-                    </span>
-                  </div>
-                </div>
+                {(() => {
+                  const modalMaterialCost = selectedBomItems.reduce(
+                    (sum: number, it: any) => sum + (Number(it.qty || 0) * Number(it.price || 0)),
+                    0
+                  );
+                  const laborCost = Number(selectedBomDetail?.labor_cost || 0);
+                  const overheadCost = Number(selectedBomDetail?.overhead_cost || 0);
+                  const storedTotal = Number(selectedBomDetail?.total_cost || 0);
+                  const finalTotalCost = storedTotal > 0 ? storedTotal : (modalMaterialCost + laborCost + overheadCost);
+                  return (
+                    <div className="bg-gray-900 text-white rounded-2xl p-5 space-y-3">
+                      <div className="flex justify-between items-center text-xs text-gray-300">
+                        <span>Total Biaya Material (Komponen):</span>
+                        <span className="font-bold">Rp {modalMaterialCost.toLocaleString("id-ID", { minimumFractionDigits: 2 })}</span>
+                      </div>
+                      <div className="flex justify-between items-center text-xs text-gray-300">
+                        <span>Biaya Tenaga Kerja (Labor):</span>
+                        <span className="font-bold">Rp {laborCost.toLocaleString("id-ID", { minimumFractionDigits: 2 })}</span>
+                      </div>
+                      <div className="flex justify-between items-center text-xs text-gray-300">
+                        <span>Biaya Overhead Pabrik:</span>
+                        <span className="font-bold">Rp {overheadCost.toLocaleString("id-ID", { minimumFractionDigits: 2 })}</span>
+                      </div>
+                      <div className="border-t border-gray-800 pt-3 flex justify-between items-center text-sm font-black text-white">
+                        <span>TOTAL ESTIMASI HPP FORMULA:</span>
+                        <span className="text-xl text-emerald-400">
+                          Rp {finalTotalCost.toLocaleString("id-ID", { minimumFractionDigits: 2 })} / {selectedBomDetail?.finished_good_unit || "Unit"}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })()}
 
               </div>
             )}

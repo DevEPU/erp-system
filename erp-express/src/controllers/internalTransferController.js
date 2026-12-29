@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const stockService = require('../services/stockService');
 
 // Utility for BigInt & Date serialization
 const serialize = (data) => {
@@ -44,56 +45,15 @@ exports.generateTransferReference = async function (connection, typeCode) {
     return `${prefix}${String(sequence).padStart(4, '0')}`;
 };
 
-// Helper: Adjust Stock in warehouse_stocks and product_locations
-async function adjustWarehouseStock(connection, productId, warehouseId, qty, supplierId = null) {
-    const qtyVal = Number(qty);
-    if (qtyVal === 0) return;
-
-    // 1. Update or Insert warehouse_stocks
-    let wsQuery = 'SELECT id, qty_stock FROM warehouse_stocks WHERE product_id = ? AND warehouse_id = ?';
-    let wsParams = [productId, warehouseId];
-    if (supplierId !== null) {
-        wsQuery += ' AND supplier_id = ?';
-        wsParams.push(supplierId);
-    } else {
-        wsQuery += ' AND supplier_id IS NULL';
-    }
-
-    const [wsRows] = await connection.execute(wsQuery, wsParams);
-    if (wsRows.length > 0) {
-        await connection.execute(
-            'UPDATE warehouse_stocks SET qty_stock = GREATEST(0, qty_stock + ?), updated_at = NOW() WHERE id = ?',
-            [qtyVal, wsRows[0].id]
-        );
-    } else {
-        await connection.execute(
-            'INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, created_at, updated_at) VALUES (?, ?, ?, ?, NOW(), NOW())',
-            [productId, warehouseId, supplierId, Math.max(0, qtyVal)]
-        );
-    }
-
-    // 2. Update or Insert product_locations
-    const [locRows] = await connection.execute(
-        'SELECT id, stock FROM product_locations WHERE product_id = ? AND warehouse_id = ?',
-        [productId, warehouseId]
-    );
-    if (locRows.length > 0) {
-        await connection.execute(
-            'UPDATE product_locations SET stock = GREATEST(0, stock + ?), updated_at = NOW() WHERE id = ?',
-            [qtyVal, locRows[0].id]
-        );
-    } else {
-        await connection.execute(
-            'INSERT INTO product_locations (product_id, warehouse_id, aisle, stock, created_at, updated_at) VALUES (?, ?, "A1", ?, NOW(), NOW())',
-            [productId, warehouseId, Math.max(0, qtyVal)]
-        );
-    }
-
-    // 3. Sync products total quantity
-    await connection.execute(
-        'UPDATE products SET product_quantity = (SELECT COALESCE(SUM(qty_stock), 0) FROM warehouse_stocks WHERE product_id = ?), updated_at = NOW() WHERE id = ?',
-        [productId, productId]
-    );
+// Helper: Condition-aware stock adjustment synchronized via stockService
+async function adjustWarehouseStock(connection, productId, warehouseId, qty, supplierId = null, condition = 'OK') {
+    await stockService.adjustWarehouseStock(connection, {
+        productId,
+        warehouseId,
+        qty,
+        condition,
+        supplierId
+    });
 }
 
 // GET /api/internal-transfers
@@ -114,8 +74,14 @@ exports.getTransfers = async (req, res) => {
         const params = [];
 
         if (transfer_type && transfer_type !== 'all') {
-            query += ' AND t.transfer_type = ?';
-            params.push(transfer_type);
+            const types = String(transfer_type).split(',').map(t => t.trim()).filter(Boolean);
+            if (types.length === 1) {
+                query += ' AND t.transfer_type = ?';
+                params.push(types[0]);
+            } else if (types.length > 1) {
+                query += ` AND t.transfer_type IN (${types.map(() => '?').join(',')})`;
+                params.push(...types);
+            }
         }
         if (status && status !== 'all') {
             query += ' AND t.status = ?';
@@ -266,7 +232,9 @@ exports.createTransfer = async (req, res) => {
 
             // Deduct stock from origin warehouse if from_warehouse_id is specified
             if (from_warehouse_id) {
-                await adjustWarehouseStock(connection, item.product_id, from_warehouse_id, -qtySent, item.supplier_id || null);
+                const isNgTransfer = transfer_type.includes('CRUSHER') || transfer_type.includes('NG') || item.stock_condition === 'NG';
+                const deductCond = item.source_condition || item.stock_condition || (isNgTransfer ? 'NG' : 'OK');
+                await adjustWarehouseStock(connection, item.product_id, from_warehouse_id, -qtySent, item.supplier_id || null, deductCond);
             }
         }
 
@@ -316,8 +284,10 @@ exports.receiveTransfer = async (req, res) => {
 
         for (const detail of details) {
             const inputItem = items.find(it => String(it.id) === String(detail.id));
-            const qtyReceived = inputItem !== undefined ? Number(inputItem.qty_received) : Number(detail.qty_sent);
-            const qtyRejected = inputItem !== undefined ? Number(inputItem.qty_rejected || 0) : 0;
+            const rawOk = inputItem ? (inputItem.qty_received ?? inputItem.qty_ok) : undefined;
+            const rawNg = inputItem ? (inputItem.qty_rejected ?? inputItem.qty_ng) : undefined;
+            const qtyReceived = rawOk !== undefined ? Number(rawOk) : Number(detail.qty_sent);
+            const qtyRejected = rawNg !== undefined ? Number(rawNg || 0) : 0;
 
             await connection.execute(`
                 UPDATE internal_transfer_details 
@@ -325,9 +295,91 @@ exports.receiveTransfer = async (req, res) => {
                 WHERE id = ?
             `, [qtyReceived, qtyRejected, detail.id]);
 
-            // Increment stock in target warehouse for qtyReceived
-            if (transfer.to_warehouse_id && qtyReceived > 0) {
-                await adjustWarehouseStock(connection, detail.product_id, transfer.to_warehouse_id, qtyReceived, detail.supplier_id || null);
+            // Increment OK / target-condition stock in target warehouse for qtyReceived (supporting optional WIP -> SFG conversion and Material/Component NG returns)
+            const okProductId = inputItem?.sfg_product_id ? Number(inputItem.sfg_product_id) : detail.product_id;
+            const parsedHeaderCond = String(transfer.notes || '').includes('[COND:Quarantine]')
+                ? 'Quarantine'
+                : (String(transfer.notes || '').includes('[COND:NG]') ? 'NG' : null);
+            const returnCond = inputItem?.stock_condition || checksheet_data?.return_condition || parsedHeaderCond || (transfer.transfer_type.includes('CRUSHER') ? 'NG' : 'OK');
+            const targetSupplierId = transfer.transfer_type === 'PREP_TO_PROD'
+                ? null
+                : (detail.supplier_id || null);
+
+            if (qtyReceived > 0) {
+                if (transfer.to_warehouse_id) {
+                    await adjustWarehouseStock(connection, okProductId, transfer.to_warehouse_id, qtyReceived, targetSupplierId, returnCond);
+                } else if (inputItem?.sfg_product_id && Number(inputItem.sfg_product_id) !== Number(detail.product_id)) {
+                    await adjustWarehouseStock(connection, Number(inputItem.sfg_product_id), transfer.from_warehouse_id || 2, qtyReceived, targetSupplierId, 'OK');
+                }
+
+                // Sync PROD_TO_QC receipt back to production_outputs so QC Check Sheet unlocks!
+                if (transfer.transfer_type === 'PROD_TO_QC' && transfer.source_document_id) {
+                    await connection.execute(
+                        `UPDATE production_outputs
+                         SET status = 'WIP_RECEIVED_QC',
+                             qty_received = ?,
+                             qty_ok = ?,
+                             updated_at = NOW()
+                         WHERE id = ? AND status IN ('WIP', 'WIP_READY_TRANSFER', 'SFG_PENDING_QC')`,
+                        [qtyReceived, qtyReceived, transfer.source_document_id]
+                    );
+                }
+
+                // If PROD -> MATKOM return is NG (kontaminasi) or Quarantine (component reject), auto-link NG Disposal + Vendor Claim
+                if (transfer.transfer_type === 'PROD_TO_MATKOM_RETURN' && (returnCond === 'NG' || returnCond === 'Quarantine')) {
+                    const ngCat = checksheet_data?.ng_category || inputItem?.ng_category || (returnCond === 'Quarantine' ? 'Component Reject' : 'Kontaminasi Material');
+                    await stockService.createLinkedNgRecord(connection, {
+                        productId: detail.product_id,
+                        warehouseId: transfer.to_warehouse_id || 1,
+                        qty: qtyReceived,
+                        condition: returnCond,
+                        sourceType: returnCond === 'Quarantine' ? 'Vendor_Claim' : 'Production',
+                        sourceId: transfer.id,
+                        workOrderId: transfer.source_document_id || null,
+                        actionTaken: returnCond === 'Quarantine' ? 'Returned_To_Vendor' : 'Sent_To_Crusher',
+                        reason: `${ngCat} — Retur ${transfer.reference_no}`,
+                        notes: notes || detail.notes || null,
+                        processedBy: received_by,
+                        userId: req.user?.id || 1,
+                        supplierId: detail.supplier_id || null,
+                        addStockToWarehouse: false
+                    });
+                    if (returnCond === 'Quarantine') {
+                        await connection.execute(
+                            `INSERT INTO vendor_claims (production_output_id, product_id, qty_ng_component, status, created_at, updated_at)
+                             VALUES (0, ?, ?, 'QUARANTINED', NOW(), NOW())`,
+                            [detail.product_id, qtyReceived]
+                        );
+                        if (transfer.source_document_id && checksheet_data?.request_replacement !== false) {
+                            await connection.execute(
+                                `INSERT INTO material_issuance_replacements (wo_id, production_output_id, product_id, qty_requested, status, created_at, updated_at)
+                                 VALUES (?, NULL, ?, ?, 'PENDING', NOW(), NOW())`,
+                                [transfer.source_document_id, detail.product_id, qtyReceived]
+                            );
+                        }
+                    }
+                }
+            }
+            if (qtyRejected > 0) {
+                const ngDestWh = transfer.to_warehouse_id || transfer.from_warehouse_id || 2;
+                const rejCond = transfer.transfer_type === 'STORE_TO_PROD' ? 'Quarantine' : 'NG';
+                await adjustWarehouseStock(connection, detail.product_id, ngDestWh, qtyRejected, detail.supplier_id || null, rejCond);
+                await stockService.createLinkedNgRecord(connection, {
+                    productId: detail.product_id,
+                    warehouseId: ngDestWh,
+                    qty: qtyRejected,
+                    condition: rejCond,
+                    sourceType: transfer.transfer_type === 'STORE_TO_PROD' ? 'Vendor_Claim' : 'QC_Gate',
+                    sourceId: transfer.id,
+                    workOrderId: transfer.source_document_id || null,
+                    actionTaken: inputItem?.ng_action || (transfer.transfer_type === 'STORE_TO_PROD' ? 'Returned_To_Vendor' : 'Sent_To_Crusher'),
+                    reason: `NG Inspeksi ${transfer.transfer_type} (${transfer.reference_no})`,
+                    notes: notes || null,
+                    processedBy: received_by,
+                    userId: req.user?.id || 1,
+                    supplierId: detail.supplier_id || null,
+                    addStockToWarehouse: false
+                });
             }
         }
 
@@ -403,6 +455,8 @@ exports.createSuratJalanBalikan = async (req, res) => {
             status = 'Received_Full',
             received_by = 'Staff Delivery',
             checksheet_notes = '',
+            is_tukar_guling = false,
+            auto_transfer_to_qc = false,
             return_items = [] // items that were rejected/returned back to FG
         } = req.body;
 
@@ -435,14 +489,106 @@ exports.createSuratJalanBalikan = async (req, res) => {
             return_date,
             status,
             received_by,
-            checksheet_notes
+            `${checksheet_notes}${is_tukar_guling ? ' | [TUKAR GULING]' : ''}`
         ]);
+
+        let replacementSjRef = null;
+        let qcTransferRef = null;
+        const ngItemsForCustomer = [];
 
         // If there are return items that came back to warehouse FG (warehouse_id = 3)
         for (const item of return_items) {
-            const qtyReturned = Number(item.qty || 0);
-            if (qtyReturned > 0) {
-                await adjustWarehouseStock(connection, item.product_id, 3, qtyReturned, null);
+            const qtyReturned = Number(item.qty || item.qty_returned || 0);
+            if (qtyReturned > 0 && item.product_id) {
+                const cond = item.stock_condition || item.condition || 'Quarantine';
+                await adjustWarehouseStock(connection, item.product_id, 3, qtyReturned, null, cond);
+
+                if (cond !== 'OK') {
+                    const claimCode = `CLM-${now.toISOString().slice(2,10).replace(/-/g,'')}-${Math.floor(100 + Math.random() * 900)}`;
+                    const [clRes] = await connection.execute(
+                        `INSERT INTO customer_claims (claim_code, customer_id, product_id, qty_claimed, claim_date, ng_type, notes, status, surat_jalan_id, investigation_status, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, 'QUARANTINED', ?, 'Pending', NOW(), NOW())`,
+                        [
+                            claimCode,
+                            customer_id || 1,
+                            item.product_id,
+                            qtyReturned,
+                            return_date,
+                            item.ng_type || checksheet_notes || 'NG Balikan Surat Jalan',
+                            `SJ Balikan: ${reference_no} (Ref SJ: ${surat_jalan_ref || '-'})`,
+                            surat_jalan_id || null
+                        ]
+                    );
+
+                    await stockService.createLinkedNgRecord(connection, {
+                        productId: item.product_id,
+                        warehouseId: 3,
+                        qty: qtyReturned,
+                        condition: cond,
+                        sourceType: 'Customer_Claim',
+                        sourceId: clRes.insertId,
+                        actionTaken: 'Sent_To_Crusher',
+                        reason: item.ng_type || `NG SJ Balikan ${reference_no}`,
+                        notes: `Ref SJ: ${surat_jalan_ref || '-'}${is_tukar_guling ? ' | Tukar Guling' : ''}`,
+                        processedBy: received_by,
+                        userId: req.user?.id || 1,
+                        addStockToWarehouse: false
+                    });
+
+                    ngItemsForCustomer.push({
+                        product_id: item.product_id,
+                        product_name: item.product_name || `Product #${item.product_id}`,
+                        product_code: item.product_code || null,
+                        product_unit: item.product_unit || 'PCS',
+                        qty_returned: qtyReturned,
+                        qty_replacement: Number(item.qty_replacement || qtyReturned)
+                    });
+                }
+            }
+        }
+
+        // Tukar Guling: deduct OK stock from WHFG (WH=3) & create replacement Surat Jalan
+        if (is_tukar_guling && ngItemsForCustomer.length > 0) {
+            replacementSjRef = `DO-TG/${year}/${month}/${String(Date.now()).slice(-4)}`;
+            const [repSj] = await connection.execute(
+                `INSERT INTO surat_jalan (reference, customer_id, source_type, source_ref, driver_name, vehicle_no, delivery_date, note, status, created_at, updated_at)
+                 VALUES (?, ?, 'TUKAR_GULING', ?, ?, ?, ?, ?, 'Posted', NOW(), NOW())`,
+                [
+                    replacementSjRef,
+                    customer_id || null,
+                    surat_jalan_ref || reference_no,
+                    driver_name || '-',
+                    vehicle_no || '-',
+                    return_date,
+                    `Surat Jalan Tukar Guling (Pengganti NG ${reference_no})`
+                ]
+            );
+            for (const rep of ngItemsForCustomer) {
+                if (rep.qty_replacement > 0) {
+                    await connection.execute(
+                        `INSERT INTO surat_jalan_details (sj_id, product_id, product_name, product_code, product_unit, qty_delivered, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+                        [repSj.insertId, rep.product_id, rep.product_name, rep.product_code, rep.product_unit, rep.qty_replacement]
+                    );
+                    await adjustWarehouseStock(connection, rep.product_id, 3, -rep.qty_replacement, null, 'OK');
+                }
+            }
+        }
+
+        // Auto Transfer from WHFG (WH=3) -> Quality Gate (FG_TO_QC_CLAIM) for Total NG vs Repair check
+        if (auto_transfer_to_qc && ngItemsForCustomer.length > 0) {
+            qcTransferRef = await exports.generateTransferReference(connection, 'WFG-QCG');
+            const [trfRes] = await connection.execute(
+                `INSERT INTO internal_transfers (reference_no, transfer_type, from_warehouse_id, to_warehouse_id, source_reference, status, transferred_by, transfer_date, notes, created_at, updated_at)
+                 VALUES (?, 'FG_TO_QC_CLAIM', 3, NULL, ?, 'Pending', ?, ?, ?, NOW(), NOW())`,
+                [qcTransferRef, reference_no, received_by, return_date, `Transfer part balikan NG (${reference_no}) dari WHFG ke Quality untuk cek NG Total / Repair`]
+            );
+            for (const ngi of ngItemsForCustomer) {
+                await connection.execute(
+                    `INSERT INTO internal_transfer_details (transfer_id, product_id, qty_sent, unit, notes, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, NOW(), NOW())`,
+                    [trfRes.insertId, ngi.product_id, ngi.qty_returned, ngi.product_unit, `Dari ${reference_no}`]
+                );
             }
         }
 
@@ -450,7 +596,9 @@ exports.createSuratJalanBalikan = async (req, res) => {
         return res.status(201).json({
             success: true,
             message: `Penerimaan Surat Jalan Balikan (${reference_no}) berhasil dicatat!`,
-            reference_no
+            reference_no,
+            replacement_sj_reference: replacementSjRef,
+            qc_transfer_reference: qcTransferRef
         });
     } catch (err) {
         await connection.rollback();

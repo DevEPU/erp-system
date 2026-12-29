@@ -38,6 +38,9 @@ export default function SuratJalanBalikanPage() {
   const [checkCapCustomer, setCheckCapCustomer] = useState(true);
   const [checkSignCustomer, setCheckSignCustomer] = useState(true);
   const [checkSheetNotes, setCheckSheetNotes] = useState("");
+  const [returnItems, setReturnItems] = useState<any[]>([]);
+  const [isTukarGuling, setIsTukarGuling] = useState(false);
+  const [autoTransferToQc, setAutoTransferToQc] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -73,6 +76,33 @@ export default function SuratJalanBalikanPage() {
     }
   };
 
+  const handleSelectSuratJalan = async (sjRef: string) => {
+    setSelectedSjRef(sjRef);
+    const match = suratJalanList.find(s => s.reference === sjRef);
+    if (!match) {
+      setSelectedSjId("");
+      setReturnItems([]);
+      return;
+    }
+    setSelectedSjId(match.id);
+    try {
+      const detRes = await api.express.get(`/surat-jalan/${match.id}`);
+      const details = detRes?.data?.data?.details || [];
+      setReturnItems(details.map((d: any) => ({
+        product_id: d.product_id,
+        product_name: d.product_name,
+        product_code: d.product_code,
+        product_unit: d.product_unit || "PCS",
+        qty_delivered: Number(d.qty_delivered || 0),
+        qty: 0,
+        qty_replacement: 0,
+        ng_type: "NG Pengiriman / Customer"
+      })));
+    } catch {
+      setReturnItems([]);
+    }
+  };
+
   const handleCreateBalikan = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedSjRef) {
@@ -81,24 +111,47 @@ export default function SuratJalanBalikanPage() {
     }
     setSubmitting(true);
     try {
+      const matchSj = suratJalanList.find(s => s.reference === selectedSjRef);
+      const activeReturnItems = returnItems
+        .filter((it) => Number(it.qty || 0) > 0)
+        .map((it) => ({
+          product_id: it.product_id,
+          product_name: it.product_name,
+          product_code: it.product_code,
+          product_unit: it.product_unit,
+          qty: Number(it.qty),
+          qty_replacement: Number(it.qty_replacement || it.qty),
+          stock_condition: "Quarantine",
+          ng_type: it.ng_type || checkSheetNotes || "NG Customer"
+        }));
+
       const payload = {
         surat_jalan_id: selectedSjId ? Number(selectedSjId) : null,
         surat_jalan_ref: selectedSjRef,
+        customer_id: matchSj?.customer_id || null,
         driver_name: driverName,
         vehicle_no: vehicleNo,
         return_date: returnDate,
         status,
         received_by: receivedBy,
-        checksheet_notes: `Cap Customer: ${checkCapCustomer ? 'Ada' : 'Tidak'} | TTD: ${checkSignCustomer ? 'Lengkap' : 'Belum'} | ${checkSheetNotes}`
+        checksheet_notes: `Cap Customer: ${checkCapCustomer ? 'Ada' : 'Tidak'} | TTD: ${checkSignCustomer ? 'Lengkap' : 'Belum'} | ${checkSheetNotes}`,
+        is_tukar_guling: isTukarGuling && activeReturnItems.length > 0,
+        auto_transfer_to_qc: autoTransferToQc && activeReturnItems.length > 0,
+        return_items: activeReturnItems
       };
 
-      await api.express.post("/internal-transfers/sj-balikan", payload);
+      const res = await api.express.post("/internal-transfers/sj-balikan", payload);
       setIsModalOpen(false);
-      alert("Verifikasi penerimaan Surat Jalan Balikan berhasil dicatat!");
+      setReturnItems([]);
+      const extras = [
+        res.data?.replacement_sj_reference ? `SJ Tukar Guling: ${res.data.replacement_sj_reference}` : null,
+        res.data?.qc_transfer_reference ? `Transfer Quality: ${res.data.qc_transfer_reference}` : null
+      ].filter(Boolean).join(" | ");
+      alert(`Verifikasi penerimaan Surat Jalan Balikan berhasil dicatat!${extras ? ` (${extras})` : ""}`);
       fetchLogs();
     } catch (err: any) {
       console.error("Error creating SJ balikan:", err);
-      alert(err.message || "Gagal mencatat surat jalan balikan.");
+      alert(err.response?.data?.message || err.message || "Gagal mencatat surat jalan balikan.");
     } finally {
       setSubmitting(false);
     }
@@ -266,12 +319,7 @@ export default function SuratJalanBalikanPage() {
                   {suratJalanList.length > 0 ? (
                     <select
                       value={selectedSjRef}
-                      onChange={(e) => {
-                        const val = e.target.value;
-                        setSelectedSjRef(val);
-                        const match = suratJalanList.find(s => s.reference === val);
-                        if (match) setSelectedSjId(match.id);
-                      }}
+                      onChange={(e) => handleSelectSuratJalan(e.target.value)}
                       required
                       className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold"
                     >
@@ -380,6 +428,70 @@ export default function SuratJalanBalikanPage() {
                   className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-xs font-semibold"
                 />
               </div>
+
+              {(status === "Received_Partial" || status === "Rejected") && returnItems.length > 0 && (
+                <div className="p-4 bg-red-50/40 border border-red-100 rounded-2xl space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs font-black text-red-800 uppercase tracking-wider">
+                      Barang NG Balikan → Masuk Karantina WHFG
+                    </p>
+                    <div className="flex flex-wrap gap-3 text-xs font-bold">
+                      <label className="flex items-center gap-1.5 text-blue-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={isTukarGuling}
+                          onChange={(e) => setIsTukarGuling(e.target.checked)}
+                          className="rounded text-blue-600"
+                        />
+                        <span>Tukar Guling (Buat SJ Pengganti)</span>
+                      </label>
+                      <label className="flex items-center gap-1.5 text-purple-700 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoTransferToQc}
+                          onChange={(e) => setAutoTransferToQc(e.target.checked)}
+                          className="rounded text-purple-600"
+                        />
+                        <span>Transfer ke Quality</span>
+                      </label>
+                    </div>
+                  </div>
+                  <div className="overflow-x-auto bg-white rounded-xl border border-red-100">
+                    <table className="w-full text-left text-xs">
+                      <thead>
+                        <tr className="bg-gray-50 text-[10px] font-black text-gray-400 uppercase">
+                          <th className="px-3 py-2">Produk</th>
+                          <th className="px-3 py-2 text-center">Qty SJ</th>
+                          <th className="px-3 py-2 text-center">Qty NG Balik</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-gray-50">
+                        {returnItems.map((it, idx) => (
+                          <tr key={idx}>
+                            <td className="px-3 py-2 font-bold text-gray-800">{it.product_name}</td>
+                            <td className="px-3 py-2 text-center font-bold text-gray-500">{it.qty_delivered} {it.product_unit}</td>
+                            <td className="px-3 py-2 text-center">
+                              <input
+                                type="number"
+                                min={0}
+                                max={it.qty_delivered}
+                                value={it.qty}
+                                onChange={(e) => {
+                                  const next = [...returnItems];
+                                  const val = Math.min(it.qty_delivered, Math.max(0, Number(e.target.value)));
+                                  next[idx] = { ...next[idx], qty: val, qty_replacement: val };
+                                  setReturnItems(next);
+                                }}
+                                className="w-20 px-2 py-1 text-center bg-red-50/50 border border-red-200 rounded-lg font-black text-red-700"
+                              />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
 
               <div className="flex justify-end gap-3 pt-4 border-t border-gray-100">
                 <button type="button" onClick={() => setIsModalOpen(false)} className="px-6 py-2.5 bg-gray-100 rounded-xl text-xs font-bold">

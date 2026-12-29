@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const accountingService = require('../services/accountingService');
+const stockService = require('../services/stockService');
 
 const serialize = (data) => JSON.parse(JSON.stringify(data, (k, v) => (typeof v === 'bigint' ? v.toString() : v)));
 
@@ -239,14 +240,14 @@ exports.createPurchaseReturn = async (req, res) => {
             for (const it of items) {
                 const qtyRet = accountingService.toNum(it.qty_returned || it.quantity);
                 if (!it.product_id || qtyRet <= 0) continue;
-                await conn.query(
-                    `UPDATE warehouse_stocks SET qty_stock = GREATEST(0, qty_stock - ?), updated_at = NOW() WHERE product_id = ? AND warehouse_id = ?`,
-                    [qtyRet, it.product_id, whId]
-                );
-                await conn.query(
-                    `UPDATE products SET product_quantity = GREATEST(0, product_quantity - ?) WHERE id = ?`,
-                    [qtyRet, it.product_id]
-                );
+                const cond = it.stock_condition || req.body.stock_condition || 'OK';
+                await stockService.adjustWarehouseStock(conn, {
+                    productId: it.product_id,
+                    warehouseId: whId,
+                    qty: -qtyRet,
+                    condition: cond,
+                    supplierId: it.supplier_id || supplier_id || null
+                });
             }
         }
 
@@ -285,6 +286,20 @@ exports.createPurchaseReturn = async (req, res) => {
                 lines: jLines
             });
             await conn.query(`UPDATE purchase_returns SET journal_id = ? WHERE id = ?`, [posted.journalId, retId]);
+        }
+
+        // Link back to NG Disposal / Vendor Claim if triggered from a Vendor Claim return
+        if (req.body.ng_disposal_id) {
+            await conn.query(
+                `UPDATE ng_disposals SET status = 'Completed', action_taken = 'Returned_To_Vendor', journal_id = COALESCE(?, journal_id), notes = CONCAT(COALESCE(notes, ''), ?), updated_at = NOW() WHERE id = ?`,
+                [posted?.journalId || null, `\nRetur Pembelian: ${ref}`, Number(req.body.ng_disposal_id)]
+            );
+        }
+        if (req.body.vendor_claim_id) {
+            await conn.query(
+                `UPDATE vendor_claims SET status = 'CREDITED', updated_at = NOW() WHERE id = ?`,
+                [Number(req.body.vendor_claim_id)]
+            );
         }
 
         await conn.commit();

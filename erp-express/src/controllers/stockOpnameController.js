@@ -1,5 +1,6 @@
 const db = require('../config/db');
 const accountingService = require('../services/accountingService');
+const stockService = require('../services/stockService');
 
 // Utility for BigInt serialization
 const serialize = (data) => {
@@ -147,7 +148,7 @@ exports.loadSystemStockForOpname = async (req, res) => {
         if (warehouse_id && warehouse_id !== '' && warehouse_id !== 'all') {
             // Fetch stocks for this specific warehouse
             const [warehouseStocks] = await db.query(`
-                SELECT * FROM warehouse_stocks WHERE warehouse_id = ?
+                SELECT * FROM warehouse_stocks WHERE warehouse_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'
             `, [Number(warehouse_id)]);
 
             for (const p of products) {
@@ -381,10 +382,9 @@ exports.adjustStockOpname = async (req, res) => {
             let unitCost = 0;
 
             if (sto.warehouse_id) {
-                // Check if stock row exists for this warehouse & product & supplier
                 const [stockRows] = await connection.execute(
                     `SELECT id, qty_stock, hpp FROM warehouse_stocks 
-                     WHERE product_id = ? AND warehouse_id = ? 
+                     WHERE product_id = ? AND warehouse_id = ? AND COALESCE(stock_condition, 'OK') = 'OK'
                      AND (supplier_id = ? OR (supplier_id IS NULL AND ? IS NULL))`,
                     [item.product_id, sto.warehouse_id, finalSupplierId, finalSupplierId]
                 );
@@ -397,25 +397,20 @@ exports.adjustStockOpname = async (req, res) => {
                     );
                 } else {
                     await connection.execute(
-                        `INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, created_at, updated_at)
-                         VALUES (?, ?, ?, ?, NOW(), NOW())`,
+                        `INSERT INTO warehouse_stocks (product_id, warehouse_id, supplier_id, qty_stock, stock_condition, created_at, updated_at)
+                         VALUES (?, ?, ?, ?, 'OK', NOW(), NOW())`,
                         [item.product_id, sto.warehouse_id, finalSupplierId, item.qty_physical]
                     );
                 }
             }
 
             if (unitCost === 0) {
-                const [pCost] = await connection.execute(`SELECT COALESCE(NULLIF(product_cost,0), product_price, 0) AS cost FROM products WHERE id = ? LIMIT 1`, [item.product_id]);
-                unitCost = Number(pCost[0]?.cost || 0);
+                unitCost = await stockService.resolveProductUnitCost(connection, item.product_id, sto.warehouse_id);
             }
 
-            // Adjust global products.product_quantity using the calculated difference
             const difference = Number(item.qty_difference);
             netValueDelta += difference * unitCost;
-            await connection.execute(
-                `UPDATE products SET product_quantity = GREATEST(0, product_quantity + ?) WHERE id = ?`,
-                [difference, item.product_id]
-            );
+            await stockService.syncProductLocationsAndQuantity(connection, item.product_id, sto.warehouse_id || null);
         }
 
         // GL INTEGRATION: Posting selisih Stock Opname ke COA terkait

@@ -1,5 +1,28 @@
 const db = require('../config/db');
 const approvalService = require('../services/approvalService');
+const { APPROVAL_MENU_PRESETS } = require('../config/approvalMenus');
+
+let menuSchemaEnsured = false;
+async function ensureMenuSchema() {
+    if (menuSchemaEnsured) return;
+    try {
+        const [cols] = await db.execute(
+            `SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'approval_types' AND COLUMN_NAME = 'menu_key'`
+        );
+        if (cols.length === 0) {
+            await db.execute('ALTER TABLE approval_types ADD COLUMN menu_key VARCHAR(120) NULL AFTER approval_name');
+        }
+        menuSchemaEnsured = true;
+    } catch (e) {
+        console.error('[APPROVAL] Failed ensuring menu_key column:', e.message);
+    }
+}
+
+function getPresetByKey(menuKey) {
+    if (!menuKey) return null;
+    return APPROVAL_MENU_PRESETS.find((p) => p.menu_key === menuKey) || null;
+}
 
 // Utility function for BigInt serialization
 const serialize = (data) => JSON.parse(JSON.stringify(data, (key, value) =>
@@ -8,8 +31,20 @@ const serialize = (data) => JSON.parse(JSON.stringify(data, (key, value) =>
 
 exports.getApprovalTypes = async (req, res) => {
     try {
+        await ensureMenuSchema();
         const [rows] = await db.execute('SELECT * FROM approval_types ORDER BY id DESC');
-        return res.json({ data: serialize(rows) });
+        const enriched = rows.map((row) => {
+            const preset =
+                (row.menu_key && APPROVAL_MENU_PRESETS.find((p) => p.menu_key === row.menu_key)) ||
+                APPROVAL_MENU_PRESETS.find((p) => p.target_table === row.target_table) ||
+                null;
+            return {
+                ...row,
+                menu_label: preset?.label || null,
+                menu_module: preset?.module || null
+            };
+        });
+        return res.json({ data: serialize(enriched) });
     } catch (error) { res.status(500).json({ message: error.message }); }
 };
 
@@ -30,23 +65,42 @@ exports.getDatabaseTablesSchema = async (req, res) => {
     }
 };
 
+exports.getApprovalMenuPresets = async (req, res) => {
+    try {
+        await ensureMenuSchema();
+        const schemaMap = await approvalService.getSchemaMap(db);
+        const menus = APPROVAL_MENU_PRESETS
+            .filter((preset) => Boolean(schemaMap[preset.target_table]))
+            .map((preset) => ({
+                ...preset,
+                columns: schemaMap[preset.target_table] || []
+            }));
+        return res.json({ success: true, menus });
+    } catch (error) {
+        res.status(500).json({ message: error.message });
+    }
+};
+
 exports.createApprovalType = async (req, res) => {
-    const {
-        approval_code,
-        approval_name,
-        target_table,
-        model_class,
-        ref_column,
-        amount_column,
-        date_column,
-        status_column,
-        pending_status,
-        approved_status,
-        rejected_status,
-        auto_trigger,
-        trigger_on,
-        summary_columns
-    } = req.body;
+    await ensureMenuSchema();
+    const body = req.body || {};
+    const preset = getPresetByKey(body.menu_key);
+    const approval_code = body.approval_code || preset?.approval_code;
+    const approval_name = body.approval_name || preset?.approval_name;
+    const menu_key = body.menu_key || preset?.menu_key || null;
+    const target_table = body.target_table !== undefined ? body.target_table : preset?.target_table;
+    const model_class = body.model_class;
+    const ref_column = body.ref_column ?? preset?.ref_column;
+    const amount_column = body.amount_column !== undefined ? body.amount_column : preset?.amount_column;
+    const date_column = body.date_column ?? preset?.date_column;
+    const status_column = body.status_column !== undefined ? body.status_column : preset?.status_column;
+    const pending_status = body.pending_status ?? preset?.pending_status;
+    const approved_status = body.approved_status ?? preset?.approved_status;
+    const rejected_status = body.rejected_status ?? preset?.rejected_status;
+    const auto_trigger = body.auto_trigger !== undefined ? body.auto_trigger : preset?.auto_trigger;
+    const trigger_on = body.trigger_on ?? preset?.trigger_on;
+    const summary_columns = body.summary_columns !== undefined ? body.summary_columns : preset?.summary_columns;
+
     try {
         if (!approval_code || !approval_name) {
             return res.status(400).json({ message: 'approval_code and approval_name are required' });
@@ -57,25 +111,34 @@ exports.createApprovalType = async (req, res) => {
             if (!schemaMap[target_table]) {
                 return res.status(400).json({ message: `Tabel '${target_table}' tidak ditemukan di database.` });
             }
+            if (status_column === 'status' && !schemaMap[target_table].some((c) => c.name === 'status')) {
+                try {
+                    await db.execute(`ALTER TABLE \`${target_table}\` ADD COLUMN \`status\` VARCHAR(50) NULL DEFAULT 'Approved'`);
+                    approvalService.invalidateSchemaCache?.();
+                } catch (alterErr) {
+                    console.warn(`[APPROVAL] Could not add status column to ${target_table}:`, alterErr.message);
+                }
+            }
         }
 
         const [result] = await db.execute(
             `INSERT INTO approval_types (
-                approval_code, approval_name, target_table, model_class,
+                approval_code, approval_name, menu_key, target_table, model_class,
                 ref_column, amount_column, date_column, status_column,
                 pending_status, approved_status, rejected_status,
                 auto_trigger, trigger_on, summary_columns,
                 created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())`,
             [
                 approval_code.trim(),
                 approval_name.trim(),
+                menu_key || null,
                 target_table || null,
                 model_class || approval_name.trim(),
                 ref_column || 'id',
                 amount_column || null,
                 date_column || 'created_at',
-                status_column || 'status',
+                status_column || null,
                 pending_status || 'Waiting for Approval',
                 approved_status || 'Approved',
                 rejected_status || 'Rejected',
@@ -89,23 +152,26 @@ exports.createApprovalType = async (req, res) => {
 };
 
 exports.updateApprovalType = async (req, res) => {
+    await ensureMenuSchema();
     const { id } = req.params;
-    const {
-        approval_code,
-        approval_name,
-        target_table,
-        model_class,
-        ref_column,
-        amount_column,
-        date_column,
-        status_column,
-        pending_status,
-        approved_status,
-        rejected_status,
-        auto_trigger,
-        trigger_on,
-        summary_columns
-    } = req.body;
+    const body = req.body || {};
+    const preset = getPresetByKey(body.menu_key);
+    const approval_code = body.approval_code || preset?.approval_code;
+    const approval_name = body.approval_name || preset?.approval_name;
+    const menu_key = body.menu_key !== undefined ? (body.menu_key || null) : undefined;
+    const target_table = body.target_table !== undefined ? body.target_table : preset?.target_table;
+    const model_class = body.model_class;
+    const ref_column = body.ref_column ?? preset?.ref_column;
+    const amount_column = body.amount_column !== undefined ? body.amount_column : preset?.amount_column;
+    const date_column = body.date_column ?? preset?.date_column;
+    const status_column = body.status_column !== undefined ? body.status_column : preset?.status_column;
+    const pending_status = body.pending_status ?? preset?.pending_status;
+    const approved_status = body.approved_status ?? preset?.approved_status;
+    const rejected_status = body.rejected_status ?? preset?.rejected_status;
+    const auto_trigger = body.auto_trigger !== undefined ? body.auto_trigger : preset?.auto_trigger;
+    const trigger_on = body.trigger_on ?? preset?.trigger_on;
+    const summary_columns = body.summary_columns !== undefined ? body.summary_columns : preset?.summary_columns;
+
     try {
         if (!approval_code || !approval_name) {
             return res.status(400).json({ message: 'approval_code and approval_name are required' });
@@ -116,12 +182,21 @@ exports.updateApprovalType = async (req, res) => {
             if (!schemaMap[target_table]) {
                 return res.status(400).json({ message: `Tabel '${target_table}' tidak ditemukan di database.` });
             }
+            if (status_column === 'status' && !schemaMap[target_table].some((c) => c.name === 'status')) {
+                try {
+                    await db.execute(`ALTER TABLE \`${target_table}\` ADD COLUMN \`status\` VARCHAR(50) NULL DEFAULT 'Approved'`);
+                    approvalService.invalidateSchemaCache?.();
+                } catch (alterErr) {
+                    console.warn(`[APPROVAL] Could not add status column to ${target_table}:`, alterErr.message);
+                }
+            }
         }
 
         await db.execute(
             `UPDATE approval_types SET
                 approval_code = ?,
                 approval_name = ?,
+                menu_key = COALESCE(?, menu_key),
                 target_table = ?,
                 model_class = COALESCE(?, model_class),
                 ref_column = ?,
@@ -139,12 +214,13 @@ exports.updateApprovalType = async (req, res) => {
             [
                 approval_code.trim(),
                 approval_name.trim(),
+                menu_key !== undefined ? menu_key : null,
                 target_table || null,
                 model_class || null,
                 ref_column || 'id',
                 amount_column || null,
                 date_column || 'created_at',
-                status_column || 'status',
+                status_column || null,
                 pending_status || 'Waiting for Approval',
                 approved_status || 'Approved',
                 rejected_status || 'Rejected',
@@ -319,33 +395,57 @@ exports.getApprovalRequests = async (req, res) => {
 
         if (type && type !== 'all') {
             const typeLower = String(type).toLowerCase();
-            // Match either legacy tab alias or dynamic approval_types row (by id, code, or name)
-            const matchedType = allTypes.find(t =>
-                String(t.id) === String(type) ||
-                (t.approval_code && t.approval_code.toLowerCase() === typeLower) ||
-                (t.approval_name && t.approval_name.toLowerCase() === typeLower) ||
-                (typeLower === 'budget' && t.approval_code === 'Budget') ||
-                (typeLower === 'purchase' && t.approval_code === 'PR') ||
-                (typeLower === 'target' && t.approval_code === 'Sales') ||
-                (typeLower === 'product' && t.approval_code === 'Product') ||
-                (typeLower === 'inv_change' && t.approval_code === 'INV_CHANGE') ||
-                (typeLower === 'mpp' && (t.approval_code === 'MPP' || t.target_table === 'planning_produksi'))
-            );
+            if (typeLower === 'inv_change') {
+                const invTypes = allTypes.filter(t =>
+                    t.approval_code === 'INV_CHANGE' ||
+                    t.approval_code === 'MDP' ||
+                    t.approval_code === 'INV_NEW' ||
+                    t.target_table === 'product_change_requests' ||
+                    t.target_table === 'products'
+                );
+                const aliases = LEGACY_TYPE_ALIASES['inv_change'] || [];
+                const invTypeIds = invTypes.map(t => t.id);
+                const invModelClasses = invTypes.map(t => t.model_class || t.approval_name).filter(Boolean);
+                const allAliases = Array.from(new Set([...aliases, ...invModelClasses, 'Master Data Product']));
 
-            const aliases = LEGACY_TYPE_ALIASES[typeLower] || LEGACY_TYPE_ALIASES[type] || [];
-
-            if (matchedType && aliases.length > 0) {
-                query += ` AND (ar.approval_types_id = ? OR ar.requestable_type IN (${aliases.map(() => '?').join(',')}))`;
-                params.push(matchedType.id, ...aliases);
-            } else if (matchedType) {
-                query += ' AND (ar.approval_types_id = ? OR ar.requestable_type = ?)';
-                params.push(matchedType.id, matchedType.model_class || matchedType.approval_name);
-            } else if (aliases.length > 0) {
-                query += ` AND ar.requestable_type IN (${aliases.map(() => '?').join(',')})`;
-                params.push(...aliases);
+                if (invTypeIds.length > 0 && allAliases.length > 0) {
+                    query += ` AND (ar.approval_types_id IN (${invTypeIds.map(() => '?').join(',')}) OR ar.requestable_type IN (${allAliases.map(() => '?').join(',')}))`;
+                    params.push(...invTypeIds, ...allAliases);
+                } else if (invTypeIds.length > 0) {
+                    query += ` AND ar.approval_types_id IN (${invTypeIds.map(() => '?').join(',')})`;
+                    params.push(...invTypeIds);
+                } else if (allAliases.length > 0) {
+                    query += ` AND ar.requestable_type IN (${allAliases.map(() => '?').join(',')})`;
+                    params.push(...allAliases);
+                }
             } else {
-                query += ' AND ar.requestable_type = ?';
-                params.push(type);
+                // Match either legacy tab alias or dynamic approval_types row (by id, code, or name)
+                const matchedType = allTypes.find(t =>
+                    String(t.id) === String(type) ||
+                    (t.approval_code && t.approval_code.toLowerCase() === typeLower) ||
+                    (t.approval_name && t.approval_name.toLowerCase() === typeLower) ||
+                    (typeLower === 'budget' && t.approval_code === 'Budget') ||
+                    (typeLower === 'purchase' && t.approval_code === 'PR') ||
+                    (typeLower === 'target' && t.approval_code === 'Sales') ||
+                    (typeLower === 'product' && t.approval_code === 'Product') ||
+                    (typeLower === 'mpp' && (t.approval_code === 'MPP' || t.target_table === 'planning_produksi'))
+                );
+
+                const aliases = LEGACY_TYPE_ALIASES[typeLower] || LEGACY_TYPE_ALIASES[type] || [];
+
+                if (matchedType && aliases.length > 0) {
+                    query += ` AND (ar.approval_types_id = ? OR ar.requestable_type IN (${aliases.map(() => '?').join(',')}))`;
+                    params.push(matchedType.id, ...aliases);
+                } else if (matchedType) {
+                    query += ' AND (ar.approval_types_id = ? OR ar.requestable_type = ?)';
+                    params.push(matchedType.id, matchedType.model_class || matchedType.approval_name);
+                } else if (aliases.length > 0) {
+                    query += ` AND ar.requestable_type IN (${aliases.map(() => '?').join(',')})`;
+                    params.push(...aliases);
+                } else {
+                    query += ' AND ar.requestable_type = ?';
+                    params.push(type);
+                }
             }
         }
 
@@ -409,6 +509,55 @@ exports.getApprovalRequests = async (req, res) => {
                                 reqObj.requestable.change_data_parsed = typeof requestable.change_data === 'string' ? JSON.parse(requestable.change_data) : (requestable.change_data || {});
                             } catch (e) {
                                 reqObj.requestable.change_data_parsed = {};
+                            }
+                        }
+
+                        if (config.table === 'products') {
+                            if (requestable.category_id) {
+                                const [cats] = await db.execute('SELECT category_name FROM categories WHERE id = ? LIMIT 1', [requestable.category_id]);
+                                if (cats.length > 0) reqObj.requestable.category_name = cats[0].category_name;
+                            }
+                            if (requestable.supplier_id) {
+                                const [sups] = await db.execute('SELECT supplier_name, supplier_code FROM suppliers WHERE id = ? LIMIT 1', [requestable.supplier_id]);
+                                if (sups.length > 0) {
+                                    reqObj.requestable.supplier_name = sups[0].supplier_name;
+                                    reqObj.requestable.supplier_code = sups[0].supplier_code;
+                                }
+                            }
+                            const [units] = await db.execute(
+                                'SELECT level, unit_code, conversion_qty, buy_price, sell_price FROM product_units WHERE product_id = ? ORDER BY level ASC',
+                                [reqObj.requestable_id]
+                            );
+                            reqObj.requestable.units = units;
+                            if (units.length > 0) {
+                                reqObj.requestable.buy_price_l1 = Number(units[0].buy_price || requestable.purchase_price || requestable.product_price || 0);
+                                reqObj.requestable.sell_price_l1 = Number(units[0].sell_price || 0);
+                            } else {
+                                reqObj.requestable.buy_price_l1 = Number(requestable.purchase_price || requestable.product_price || 0);
+                                reqObj.requestable.sell_price_l1 = 0;
+                            }
+
+                            const [locs] = await db.execute(
+                                `SELECT pl.warehouse_id, pl.aisle, pl.stock, pl.min_qty, pl.max_qty, w.name as warehouse_name, w.code as warehouse_code
+                                 FROM product_locations pl
+                                 LEFT JOIN warehouses w ON pl.warehouse_id = w.id
+                                 WHERE pl.product_id = ?`,
+                                [reqObj.requestable_id]
+                            );
+                            reqObj.requestable.warehouses = locs;
+
+                            const [prodSups] = await db.execute(
+                                `SELECT ps.*, s.supplier_name, s.supplier_code
+                                 FROM product_suppliers ps
+                                 LEFT JOIN suppliers s ON ps.supplier_id = s.id
+                                 WHERE ps.product_id = ?
+                                 ORDER BY ps.is_primary DESC, ps.id ASC`,
+                                [reqObj.requestable_id]
+                            );
+                            reqObj.requestable.product_suppliers = prodSups;
+                            reqObj.requestable.is_multi_supplier = prodSups.length > 1;
+                            if (!reqObj.requestable.supplier_name && prodSups.length > 0) {
+                                reqObj.requestable.supplier_name = prodSups[0].supplier_name;
                             }
                         }
 
@@ -571,7 +720,7 @@ exports.getPendingCounts = async (req, res) => {
         }
 
         const query = `
-            SELECT t.id as type_id, t.approval_code, t.approval_name, COUNT(*) as count
+            SELECT t.id as type_id, t.approval_code, t.approval_name, t.target_table, COUNT(*) as count
             FROM approval_request_logs al
             JOIN approval_requests ar ON al.approval_request_id = ar.id
             JOIN approval_types t ON ar.approval_types_id = t.id
@@ -581,7 +730,7 @@ exports.getPendingCounts = async (req, res) => {
             AND ar.status = "pending"
             AND (t.approval_code != 'PR' OR t.approval_code IS NULL)
             AND (ar.requestable_type NOT LIKE '%Purchase%' OR ar.requestable_type IS NULL)
-            GROUP BY t.id, t.approval_code, t.approval_name
+            GROUP BY t.id, t.approval_code, t.approval_name, t.target_table
         `;
 
         const [rows] = await db.execute(query, [userId]);
@@ -621,7 +770,13 @@ exports.getPendingCounts = async (req, res) => {
                 counts['Target Sales'] += countVal;
             } else if (code === 'Product') {
                 counts['Product Request'] += countVal;
-            } else if (code === 'INV_CHANGE') {
+            } else if (
+                code === 'INV_CHANGE' ||
+                code === 'MDP' ||
+                code === 'INV_NEW' ||
+                row.target_table === 'products' ||
+                row.target_table === 'product_change_requests'
+            ) {
                 counts['Master Inventory'] += countVal;
                 counts['Perubahan Master Data Inventory'] += countVal;
                 counts['inv_change'] += countVal;
@@ -653,6 +808,7 @@ exports.getNotifications = async (req, res) => {
 
         const [allTypes] = await db.execute(`SELECT * FROM approval_types`);
         const typeById = new Map(allTypes.map(t => [Number(t.id), t]));
+        const schemaMap = await approvalService.getSchemaMap(db);
 
         // 1. PERSETUJUAN: Pending approval requests assigned to current user
         const persetujuanQuery = `
@@ -672,10 +828,102 @@ exports.getNotifications = async (req, res) => {
         `;
         const [persetujuanRows] = await db.execute(persetujuanQuery, [userId]);
 
-        for (const row of persetujuanRows) {
-            const typeRow = typeById.get(Number(row.approval_types_id)) || null;
-            const refName = await resolveSourceRefName(row, typeRow);
+        // 2. PENGAJUAN: Approval requests created by current user
+        const pengajuanQuery = `
+            SELECT ar.*, t.approval_name, t.approval_code
+            FROM approval_requests ar
+            LEFT JOIN approval_types t ON ar.approval_types_id = t.id
+            WHERE ar.created_by = ?
+            AND (t.approval_code != 'PR' OR t.approval_code IS NULL)
+            AND (ar.requestable_type NOT LIKE '%Purchase%' OR ar.requestable_type IS NULL)
+            ORDER BY ar.updated_at DESC
+            LIMIT 30
+        `;
+        const [pengajuanRows] = await db.execute(pengajuanQuery, [userId]);
 
+        // Batch resolve source document reference names (avoids N+1 per-row queries)
+        const tableBuckets = new Map();
+        const candidateCols = ['reference', 'reference_code', 'no_budgeting', 'pro_code', 'request_number', 'code', 'name'];
+        for (const row of [...persetujuanRows, ...pengajuanRows]) {
+            const typeRow = typeById.get(Number(row.approval_types_id)) || null;
+            const cfg = resolveSourceConfig(row, typeRow);
+            if (!cfg || !cfg.table || !row.requestable_id) continue;
+            const tableCols = schemaMap[cfg.table];
+            if (!tableCols || !tableCols.some(c => c.name === 'id')) continue;
+            let bucket = tableBuckets.get(cfg.table);
+            if (!bucket) {
+                bucket = { ids: new Set(), cols: new Set(['id']) };
+                tableBuckets.set(cfg.table, bucket);
+            }
+            bucket.ids.add(Number(row.requestable_id));
+            if (cfg.col && tableCols.some(c => c.name === cfg.col)) {
+                bucket.cols.add(cfg.col);
+            }
+            for (const cName of candidateCols) {
+                if (tableCols.some(c => c.name === cName)) bucket.cols.add(cName);
+            }
+        }
+
+        const refLookup = new Map();
+        await Promise.all(
+            Array.from(tableBuckets.entries()).map(async ([tableName, bucket]) => {
+                const ids = Array.from(bucket.ids).filter(Boolean);
+                if (ids.length === 0) return;
+                const selectCols = Array.from(bucket.cols).map(c => `\`${c}\``).join(', ');
+                const placeholders = ids.map(() => '?').join(', ');
+                try {
+                    const [srcRows] = await db.execute(
+                        `SELECT ${selectCols} FROM \`${tableName}\` WHERE id IN (${placeholders})`,
+                        ids
+                    );
+                    for (const srcRow of srcRows) {
+                        refLookup.set(`${tableName}:${srcRow.id}`, srcRow);
+                    }
+                } catch (err) {
+                    console.error(`Err batch resolving refNames for ${tableName}:`, err.message);
+                }
+            })
+        );
+
+        const getRefName = (row) => {
+            const typeRow = typeById.get(Number(row.approval_types_id)) || null;
+            const cfg = resolveSourceConfig(row, typeRow);
+            if (!cfg || !cfg.table) return '';
+            const r = refLookup.get(`${cfg.table}:${row.requestable_id}`);
+            if (!r) return '';
+            return r[cfg.col] || r.reference || r.reference_code || r.no_budgeting || r.pro_code || r.request_number || r.code || r.name || r.id || '';
+        };
+
+        // Batch fetch approval_request_logs for all pengajuanRows (avoids N+1 per-row queries)
+        const pengajuanIds = pengajuanRows.map(r => Number(r.id)).filter(Boolean);
+        const assignedLogMap = new Map();
+        const approvedLogMap = new Map();
+        const rejectedLogMap = new Map();
+        if (pengajuanIds.length > 0) {
+            const placeholders = pengajuanIds.map(() => '?').join(', ');
+            const [allLogs] = await db.execute(`
+                SELECT al.approval_request_id, al.level, al.action, al.id, u.name as approver_name
+                FROM approval_request_logs al
+                LEFT JOIN users u ON al.user_id = u.id
+                WHERE al.approval_request_id IN (${placeholders})
+                AND al.action IN ('assigned', 'approved', 'rejected')
+                ORDER BY al.id DESC
+            `, pengajuanIds);
+            for (const log of allLogs) {
+                const reqId = Number(log.approval_request_id);
+                if (log.action === 'assigned') {
+                    const key = `${reqId}:${log.level}`;
+                    if (!assignedLogMap.has(key)) assignedLogMap.set(key, log);
+                } else if (log.action === 'approved') {
+                    if (!approvedLogMap.has(reqId)) approvedLogMap.set(reqId, log);
+                } else if (log.action === 'rejected') {
+                    if (!rejectedLogMap.has(reqId)) rejectedLogMap.set(reqId, log);
+                }
+            }
+        }
+
+        for (const row of persetujuanRows) {
+            const refName = getRefName(row);
             const typeLabel = row.approval_name || 'Dokumen';
             const detailStr = refName ? `${typeLabel} (${refName})` : typeLabel;
             const emergencyPrefix = row.request_mode === 'post_approval' ? '[DARURAT] ' : '';
@@ -696,36 +944,14 @@ exports.getNotifications = async (req, res) => {
             });
         }
 
-        // 2. PENGAJUAN: Approval requests created by current user
-        const pengajuanQuery = `
-            SELECT ar.*, t.approval_name, t.approval_code
-            FROM approval_requests ar
-            LEFT JOIN approval_types t ON ar.approval_types_id = t.id
-            WHERE ar.created_by = ?
-            AND (t.approval_code != 'PR' OR t.approval_code IS NULL)
-            AND (ar.requestable_type NOT LIKE '%Purchase%' OR ar.requestable_type IS NULL)
-            ORDER BY ar.updated_at DESC
-            LIMIT 30
-        `;
-        const [pengajuanRows] = await db.execute(pengajuanQuery, [userId]);
-
         for (const row of pengajuanRows) {
-            const typeRow = typeById.get(Number(row.approval_types_id)) || null;
-            const refName = await resolveSourceRefName(row, typeRow);
-
+            const refName = getRefName(row);
             const typeLabel = row.approval_name || 'Dokumen';
             const detailStr = refName ? `${typeLabel}: ${refName}` : typeLabel;
 
             if (row.status === 'pending') {
-                const [approverLog] = await db.execute(`
-                    SELECT al.*, u.name as approver_name
-                    FROM approval_request_logs al
-                    LEFT JOIN users u ON al.user_id = u.id
-                    WHERE al.approval_request_id = ? AND al.level = ? AND al.action = "assigned"
-                    LIMIT 1
-                `, [row.id, row.current_level]);
-
-                const approverName = approverLog.length > 0 ? approverLog[0].approver_name : 'Approver';
+                const approverLog = assignedLogMap.get(`${Number(row.id)}:${row.current_level}`);
+                const approverName = approverLog?.approver_name || 'Approver';
                 notifications.push({
                     id: `pengajuan_${row.id}`,
                     request_id: row.id,
@@ -740,15 +966,9 @@ exports.getNotifications = async (req, res) => {
                     approval_types_id: row.approval_types_id
                 });
             } else if (row.status === 'approved') {
-                const [apprLog] = await db.execute(`
-                    SELECT al.*, u.name as approver_name
-                    FROM approval_request_logs al
-                    LEFT JOIN users u ON al.user_id = u.id
-                    WHERE al.approval_request_id = ? AND al.action = "approved"
-                    ORDER BY al.id DESC LIMIT 1
-                `, [row.id]);
-                const approverName = apprLog.length > 0 ? apprLog[0].approver_name : 'System';
-                const levelNum = apprLog.length > 0 ? apprLog[0].level : row.current_level;
+                const apprLog = approvedLogMap.get(Number(row.id));
+                const approverName = apprLog?.approver_name || 'System';
+                const levelNum = apprLog ? apprLog.level : row.current_level;
 
                 notifications.push({
                     id: `pengajuan_${row.id}`,
@@ -764,15 +984,9 @@ exports.getNotifications = async (req, res) => {
                     approval_types_id: row.approval_types_id
                 });
             } else if (row.status === 'rejected') {
-                const [rejLog] = await db.execute(`
-                    SELECT al.*, u.name as approver_name
-                    FROM approval_request_logs al
-                    LEFT JOIN users u ON al.user_id = u.id
-                    WHERE al.approval_request_id = ? AND al.action = "rejected"
-                    ORDER BY al.id DESC LIMIT 1
-                `, [row.id]);
-                const approverName = rejLog.length > 0 ? rejLog[0].approver_name : 'System';
-                const levelNum = rejLog.length > 0 ? rejLog[0].level : row.current_level;
+                const rejLog = rejectedLogMap.get(Number(row.id));
+                const approverName = rejLog?.approver_name || 'System';
+                const levelNum = rejLog ? rejLog.level : row.current_level;
 
                 notifications.push({
                     id: `pengajuan_${row.id}`,

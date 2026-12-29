@@ -180,18 +180,14 @@ export default function NgDisposalPage() {
 
       {/* Summary Cards */}
       {summary && (
-        <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
+        <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
           <div className="bg-white rounded-2xl p-4 border border-gray-100 shadow-sm">
-            <div className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Total</div>
+            <div className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Total Dokumen</div>
             <div className="text-2xl font-black text-gray-900 mt-1">{summary.total || 0}</div>
           </div>
           <div className="bg-white rounded-2xl p-4 border border-amber-100 shadow-sm">
-            <div className="text-[10px] font-black text-amber-500 uppercase tracking-widest">Pending</div>
-            <div className="text-2xl font-black text-amber-600 mt-1">{summary.pending || 0}</div>
-          </div>
-          <div className="bg-white rounded-2xl p-4 border border-blue-100 shadow-sm">
-            <div className="text-[10px] font-black text-blue-500 uppercase tracking-widest">Proses</div>
-            <div className="text-2xl font-black text-blue-600 mt-1">{summary.in_progress || 0}</div>
+            <div className="text-[10px] font-black text-amber-500 uppercase tracking-widest">Pending / Proses</div>
+            <div className="text-2xl font-black text-amber-600 mt-1">{(Number(summary.pending || 0) + Number(summary.in_progress || 0))}</div>
           </div>
           <div className="bg-white rounded-2xl p-4 border border-purple-100 shadow-sm">
             <div className="text-[10px] font-black text-purple-500 uppercase tracking-widest">Crusher</div>
@@ -200,6 +196,14 @@ export default function NgDisposalPage() {
           <div className="bg-white rounded-2xl p-4 border border-red-100 shadow-sm">
             <div className="text-[10px] font-black text-red-500 uppercase tracking-widest">Disposal</div>
             <div className="text-2xl font-black text-red-600 mt-1">{summary.disposed_count || 0}</div>
+          </div>
+          <div className="bg-white rounded-2xl p-4 border border-red-200 shadow-sm">
+            <div className="text-[10px] font-black text-red-600 uppercase tracking-widest">Total Nilai NG</div>
+            <div className="text-lg font-black text-red-700 mt-1">Rp {Math.round(Number(summary.total_ng_value || 0)).toLocaleString("id-ID")}</div>
+          </div>
+          <div className="bg-white rounded-2xl p-4 border border-emerald-200 shadow-sm">
+            <div className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Total Nilai Material Crusher</div>
+            <div className="text-lg font-black text-emerald-700 mt-1">Rp {Math.round(Number(summary.total_regrind_value || 0)).toLocaleString("id-ID")}</div>
           </div>
         </div>
       )}
@@ -301,8 +305,18 @@ export default function NgDisposalPage() {
                         <div className="text-[10px] text-gray-400 font-bold">{d.product_code}</div>
                       </td>
                       <td className="px-6 py-4 text-center">
-                        <span className="font-black text-gray-900 text-base">{d.qty}</span>
-                        <span className="text-[10px] text-gray-400 font-bold ml-1">Pcs</span>
+                        <div>
+                          <span className="font-black text-gray-900 text-base">{d.qty}</span>
+                          <span className="text-[10px] text-gray-400 font-bold ml-1">{d.product_unit || "Pcs"}</span>
+                        </div>
+                        <div className="text-[10px] font-bold text-red-600">
+                          Rp {Math.round(Number(d.computed_ng_value || 0)).toLocaleString("id-ID")}
+                        </div>
+                        {d.regrind_product_name && (
+                          <div className="text-[10px] font-bold text-purple-700 mt-0.5">
+                            → {d.regrind_product_name} (+{Number(d.qty_regrind_resin || 0)})
+                          </div>
+                        )}
                       </td>
                       <td className="px-6 py-4">
                         <span className={`px-2 py-1 rounded-lg text-[10px] font-black ${sourceCfg.color}`}>

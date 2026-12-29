@@ -69,6 +69,8 @@ type Product = {
   product_type?: string;
   bom_code?: string;
   pcs_per_pack?: number;
+  std_packaging_qty?: number;
+  std_packaging_unit?: string;
   units?: ProductUnit[];
   locations?: ProductLocation[];
   product_suppliers?: ProductSupplier[];
@@ -143,6 +145,8 @@ export default function ProductModal({
     max_qty: 0,
     product_type: "Raw Material",
     bom_code: "",
+    std_packaging_qty: 0,
+    std_packaging_unit: "",
     units: [],
     locations: [],
     product_suppliers: []
@@ -374,6 +378,8 @@ export default function ProductModal({
         ...data,
         is_asset: !!data.is_asset,
         is_mandatory: !!data.is_mandatory,
+        std_packaging_qty: Number(data.std_packaging_qty || 0),
+        std_packaging_unit: data.std_packaging_unit || "",
         units: fullUnits,
         locations: data.locations || [],
         product_suppliers: fetchedSuppliers
@@ -797,6 +803,91 @@ export default function ProductModal({
                       onChange={(val) => setFormData(prev => ({ ...prev, is_mandatory: val }))}
                       activeColor="bg-teal-500"
                     />
+                  </div>
+                </div>
+
+                {/* Standard Packaging untuk Work Order */}
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-6 mt-6 p-5 rounded-2xl bg-sky-50/40 border border-sky-100">
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black text-sky-700 uppercase tracking-widest ml-1">
+                      Standard Packaging Qty
+                      <span className="text-sky-500 font-normal ml-1 normal-case">(untuk WO)</span>
+                    </label>
+                    <input
+                      type="number"
+                      name="std_packaging_qty"
+                      min={0}
+                      step="any"
+                      value={formData.std_packaging_qty ?? 0}
+                      onChange={(e) =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          std_packaging_qty: Math.max(0, Number(e.target.value) || 0),
+                        }))
+                      }
+                      placeholder="Contoh: 25 atau 500"
+                      className="w-full px-5 py-3.5 rounded-2xl border-2 border-sky-100 bg-white focus:border-sky-500 transition-all font-black text-sky-700 text-center"
+                    />
+                  </div>
+                  <div className="space-y-2">
+                    <label className="text-[10px] font-black text-sky-700 uppercase tracking-widest ml-1">
+                      Satuan Packaging
+                    </label>
+                    <input
+                      type="text"
+                      name="std_packaging_unit"
+                      list="std-packaging-units"
+                      value={formData.std_packaging_unit || ""}
+                      onChange={(e) =>
+                        setFormData((prev) => ({
+                          ...prev,
+                          std_packaging_unit: e.target.value.toUpperCase(),
+                        }))
+                      }
+                      placeholder="BOX / SAK / BAG / PACK"
+                      className="w-full px-5 py-3.5 rounded-2xl border-2 border-sky-100 bg-white focus:border-sky-500 transition-all font-bold text-gray-700 uppercase"
+                    />
+                    <datalist id="std-packaging-units">
+                      <option value="BOX" />
+                      <option value="SAK" />
+                      <option value="BAG" />
+                      <option value="DUS" />
+                      <option value="PACK" />
+                      <option value="ROLL" />
+                      <option value="DRUM" />
+                      <option value="PAIL" />
+                      <option value="CARTON" />
+                      <option value="PALLET" />
+                    </datalist>
+                  </div>
+                  <div className="col-span-1 md:col-span-2 flex flex-col justify-center">
+                    <p className="text-[10px] font-black text-sky-700 uppercase tracking-widest">
+                      Info Kemasan Standar Pengeluaran Gudang
+                    </p>
+                    <p className="text-xs font-bold text-slate-600 mt-1">
+                      {Number(formData.std_packaging_qty || 0) > 0 ? (
+                        <>
+                          1{" "}
+                          <span className="text-sky-700 font-black">
+                            {formData.std_packaging_unit || "PACK"}
+                          </span>{" "}
+                          ={" "}
+                          <span className="text-sky-700 font-black">
+                            {Number(formData.std_packaging_qty)}
+                          </span>{" "}
+                          <span className="font-black">
+                            {formData.units?.[0]?.unit_code || formData.product_unit || "PCS"}
+                          </span>
+                          <span className="text-slate-400 font-medium ml-2">
+                            (digunakan saat opsi Std. Pack dicentang di Work Order)
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-slate-400 font-medium">
+                          Belum diatur — isi Qty &amp; Satuan jika produk ini dikeluarkan dalam kelipatan kemasan utuh pada Work Order.
+                        </span>
+                      )}
+                    </p>
                   </div>
                 </div>
               </div>

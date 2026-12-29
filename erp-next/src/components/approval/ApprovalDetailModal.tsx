@@ -11,6 +11,10 @@ import {
   Check,
   AlertTriangle,
   MessageSquare,
+  Package,
+  Tag,
+  Warehouse,
+  Users,
 } from "lucide-react";
 import { useState, useEffect } from "react";
 import SearchableSelect from "../ui/SearchableSelect";
@@ -55,6 +59,14 @@ export default function ApprovalDetailModal({
   if (!isOpen || !data || !data.requestable) return null;
 
   const entity = data.requestable;
+  const isNewProductApproval =
+    (type === "inv_change" || type.toUpperCase() === "MDP" || type.toUpperCase() === "INV_NEW") &&
+    !entity.old_data &&
+    !entity.change_data &&
+    (data.type_metadata?.target_table === "products" ||
+      data.approval_code === "MDP" ||
+      data.approval_code === "INV_NEW" ||
+      !entity.request_number);
   const backendUrl = `${API_BASE_URL}/api`;
 
   const getAuthHeaders = (): Record<string, string> => {
@@ -444,6 +456,222 @@ export default function ApprovalDetailModal({
         </div>
       </div>
     );
+  } else if (isNewProductApproval) {
+    title = entity.product_name || `Produk Baru #${entity.id}`;
+    icon = Package;
+
+    const buyPrice = Number(entity.buy_price_l1 ?? entity.purchase_price ?? entity.product_price ?? 0);
+    const sellPrice = Number(entity.sell_price_l1 ?? 0);
+    const prodSuppliers: any[] = Array.isArray(entity.product_suppliers) ? entity.product_suppliers : [];
+    const warehouses: any[] = Array.isArray(entity.warehouses) ? entity.warehouses : [];
+    const isMultiSupplier = Boolean(entity.is_multi_supplier) || prodSuppliers.length > 1;
+    const isAsset = Number(entity.is_asset) === 1;
+    const isMandatory = Number(entity.is_mandatory) === 1;
+    const primarySupplier =
+      entity.supplier_name ||
+      (prodSuppliers.length > 0 ? prodSuppliers.map((s) => s.supplier_name).filter(Boolean).join(", ") : "") ||
+      entity.customer_name ||
+      "-";
+    const warehouseDisplay =
+      warehouses.length > 0
+        ? warehouses
+            .map((w) => w.warehouse_name || w.warehouse_code || `Gudang #${w.warehouse_id}`)
+            .join(", ")
+        : "-";
+
+    detailsContent = (
+      <div className="space-y-6">
+        {/* Highlight Harga Beli & Harga Jual */}
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="p-4 rounded-2xl bg-gradient-to-br from-emerald-50 to-teal-50/60 border border-emerald-200/80 flex items-center justify-between">
+            <div>
+              <span className="text-[11px] font-bold text-emerald-700 uppercase tracking-wider block">
+                Harga Beli
+              </span>
+              <span className="text-xl font-black text-emerald-900 mt-0.5 block">
+                {formatCurrency(buyPrice)}
+              </span>
+            </div>
+            <div className="p-2.5 bg-emerald-100 text-emerald-700 rounded-xl">
+              <DollarSign size={20} />
+            </div>
+          </div>
+
+          <div className="p-4 rounded-2xl bg-gradient-to-br from-blue-50 to-indigo-50/60 border border-blue-200/80 flex items-center justify-between">
+            <div>
+              <span className="text-[11px] font-bold text-blue-700 uppercase tracking-wider block">
+                Harga Jual
+              </span>
+              <span className="text-xl font-black text-blue-900 mt-0.5 block">
+                {formatCurrency(sellPrice)}
+              </span>
+            </div>
+            <div className="p-2.5 bg-blue-100 text-blue-700 rounded-xl">
+              <Tag size={20} />
+            </div>
+          </div>
+        </div>
+
+        {/* Detail Utama Produk */}
+        <div className="border border-gray-100 rounded-2xl overflow-hidden shadow-sm bg-white">
+          <div className="px-5 py-3.5 bg-gray-50/90 border-b border-gray-100 flex items-center justify-between">
+            <h4 className="font-bold text-gray-800 text-sm flex items-center gap-2">
+              <Package size={16} className="text-emerald-600" />
+              <span>Informasi Detail Produk</span>
+            </h4>
+            <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-700 border border-amber-200">
+              {entity.status || "Waiting for Approval"}
+            </span>
+          </div>
+
+          <div className="p-5 grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4 text-sm">
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Nama Produk</span>
+              <p className="font-bold text-gray-900">{entity.product_name || "-"}</p>
+            </div>
+
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Kode Barang</span>
+              <p className="font-bold text-gray-900 font-mono">{entity.product_code || "-"}</p>
+            </div>
+
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Part Name</span>
+              <p className="font-semibold text-gray-800">{entity.part_number || "-"}</p>
+            </div>
+
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Kategori</span>
+              <p className="font-semibold text-gray-800">
+                {entity.category_name || (entity.category_id ? `Kategori #${entity.category_id}` : "-")}
+              </p>
+            </div>
+
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Supplier / Customer</span>
+              <p className="font-semibold text-gray-800">{primarySupplier}</p>
+            </div>
+
+            <div className="space-y-0.5">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider">Pcs / Pack</span>
+              <p className="font-bold text-gray-900">
+                {entity.pcs_per_pack || 1} {entity.product_unit ? `(${entity.product_unit})` : "Pcs"}
+              </p>
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider block">Asset</span>
+              <span
+                className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold border ${
+                  isAsset
+                    ? "bg-blue-50 text-blue-700 border-blue-200"
+                    : "bg-gray-100 text-gray-600 border-gray-200"
+                }`}
+              >
+                {isAsset ? "Ya" : "Tidak"}
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider block">Mandatory</span>
+              <span
+                className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold border ${
+                  isMandatory
+                    ? "bg-teal-50 text-teal-700 border-teal-200"
+                    : "bg-gray-100 text-gray-600 border-gray-200"
+                }`}
+              >
+                {isMandatory ? "Ya" : "Tidak"}
+              </span>
+            </div>
+
+            <div className="space-y-1 sm:col-span-2">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                <Warehouse size={12} /> Gudang
+              </span>
+              {warehouses.length > 0 ? (
+                <div className="flex flex-wrap gap-2 pt-0.5">
+                  {warehouses.map((w: any, idx: number) => (
+                    <span
+                      key={idx}
+                      className="inline-flex items-center gap-1.5 px-3 py-1 rounded-xl bg-emerald-50 text-emerald-800 border border-emerald-200 text-xs font-bold"
+                    >
+                      {w.warehouse_name || w.warehouse_code || `Gudang #${w.warehouse_id}`}
+                      {w.aisle ? <span className="text-emerald-600 font-medium">({w.aisle})</span> : null}
+                    </span>
+                  ))}
+                </div>
+              ) : (
+                <p className="text-gray-500 font-medium">{warehouseDisplay}</p>
+              )}
+            </div>
+
+            <div className="space-y-1.5 sm:col-span-2 pt-1 border-t border-gray-100">
+              <span className="text-[11px] font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                <Users size={12} /> Multi Supplier atau Bukan
+              </span>
+              <div className="flex items-center gap-2">
+                <span
+                  className={`inline-flex items-center px-3 py-1 rounded-full text-xs font-bold border ${
+                    isMultiSupplier
+                      ? "bg-purple-50 text-purple-700 border-purple-200"
+                      : "bg-slate-100 text-slate-700 border-slate-200"
+                  }`}
+                >
+                  {isMultiSupplier
+                    ? `Ya — Multi Supplier (${prodSuppliers.length} Supplier)`
+                    : prodSuppliers.length === 1 || entity.supplier_name
+                      ? "Bukan (Single Supplier)"
+                      : "Bukan"}
+                </span>
+              </div>
+
+              {prodSuppliers.length > 1 && (
+                <div className="mt-2 border border-gray-100 rounded-xl overflow-hidden">
+                  <table className="w-full text-xs text-left">
+                    <thead className="bg-gray-50 text-gray-500 font-bold uppercase border-b border-gray-100">
+                      <tr>
+                        <th className="px-3 py-2">Supplier</th>
+                        <th className="px-3 py-2 text-center">Alokasi</th>
+                        <th className="px-3 py-2 text-right">Harga Beli</th>
+                        <th className="px-3 py-2 text-center">Pcs/Pack</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-50">
+                      {prodSuppliers.map((ps: any, idx: number) => (
+                        <tr key={idx}>
+                          <td className="px-3 py-2 font-semibold text-gray-800">
+                            {ps.supplier_name || `Supplier #${ps.supplier_id}`}
+                            {ps.is_primary ? (
+                              <span className="ml-1.5 text-[10px] px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700 font-bold">
+                                Utama
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2 text-center font-bold text-gray-700">{ps.allocation_percent || 0}%</td>
+                          <td className="px-3 py-2 text-right font-bold text-gray-900">{formatCurrency(ps.purchase_price || 0)}</td>
+                          <td className="px-3 py-2 text-center text-gray-700">{ps.pcs_per_pack || 1}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+
+        {/* Catatan */}
+        <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200/80 space-y-1">
+          <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider flex items-center gap-1.5">
+            <FileText size={12} /> Catatan
+          </span>
+          <p className="text-sm text-gray-800 leading-relaxed whitespace-pre-line">
+            {entity.product_note || "-"}
+          </p>
+        </div>
+      </div>
+    );
   } else if (type === "inv_change") {
     title = `Perubahan Master: ${entity.product_name}`;
     icon = Box;
@@ -727,12 +955,21 @@ export default function ApprovalDetailModal({
         <div className="p-8 overflow-y-auto custom-scrollbar space-y-8">
           {/* General Info Grid */}
           <div className="grid grid-cols-2 md:grid-cols-3 gap-6">
-            <div className="space-y-1">
-              <label className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
-                <Building2 size={12} /> Departemen
-              </label>
-              <p className="font-medium text-gray-800">{deptName}</p>
-            </div>
+            {!isNewProductApproval ? (
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <Building2 size={12} /> Departemen
+                </label>
+                <p className="font-medium text-gray-800">{deptName}</p>
+              </div>
+            ) : (
+              <div className="space-y-1">
+                <label className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
+                  <Box size={12} /> Tipe Barang
+                </label>
+                <p className="font-bold text-gray-800">{entity.product_type || "Master Produk"}</p>
+              </div>
+            )}
 
             {type === "purchase" && (
               <>
@@ -810,7 +1047,7 @@ export default function ApprovalDetailModal({
                 {formatDate(entity.date || entity.created_at || data.created_at)}
               </p>
             </div>
-            {type !== "product" && (
+            {type !== "product" && type !== "inv_change" && !isNewProductApproval && (
               <div className="space-y-1 col-span-2 md:col-span-1">
                 <label className="text-xs font-bold text-gray-400 uppercase tracking-wider flex items-center gap-1.5">
                   <DollarSign size={12} /> Total Budget

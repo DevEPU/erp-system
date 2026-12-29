@@ -58,6 +58,18 @@ interface ProductionOutput {
   notes?: string | null;
   ng_category?: string | null;
   status: string;
+  wip_product_id?: number | null;
+  sfg_product_id?: number | null;
+  wip_product_name?: string | null;
+  wip_product_code?: string | null;
+  sfg_product_name?: string | null;
+  sfg_product_code?: string | null;
+  ng_disposal_ref?: string | null;
+  ng_disposal_status?: string | null;
+  ng_disposal_action?: string | null;
+  ng_total_value?: number | null;
+  regrind_product_name?: string | null;
+  qty_regrind_resin?: number | null;
   created_at: string;
   updated_at: string;
 }
@@ -86,6 +98,10 @@ export default function RealisasiProduksiPage() {
   const [isInsertMolding, setIsInsertMolding] = useState(true);
   const [bomComponents, setBomComponents] = useState<any[]>([]);
   const [componentsNgMap, setComponentsNgMap] = useState<Record<number, number>>({});
+  const [autoCrushNg, setAutoCrushNg] = useState(false);
+  const [regrindMaterials, setRegrindMaterials] = useState<any[]>([]);
+  const [regrindProductId, setRegrindProductId] = useState<string>("");
+  const [qtyRegrindResin, setQtyRegrindResin] = useState<string>("");
   const [submitting, setSubmitting] = useState(false);
 
   // Receive FG Modal State
@@ -204,9 +220,14 @@ export default function RealisasiProduksiPage() {
     setIsInsertMolding(true);
     setComponentsNgMap({});
     setBomComponents([]);
+    setAutoCrushNg(false);
+    setRegrindProductId("");
+    setQtyRegrindResin("");
     setIsModalOpen(true);
 
     try {
+      const regRes = await api.express.get("/ng-disposals/regrind-products").catch(() => null);
+      if (regRes?.data?.data) setRegrindMaterials(regRes.data.data);
       // Load BOM details for the plan to discover insert components
       const bomsRes = await api.express.get("/manufacturing/boms");
       if (bomsRes && bomsRes.data && bomsRes.data.success) {
@@ -283,12 +304,15 @@ export default function RealisasiProduksiPage() {
         component_ng_list: componentNgList,
         ng_type: valNg > 0 ? ngType : null,
         notes: valNg > 0 ? notes : null,
-        ng_category: valNg > 0 ? ngCategory : null
+        ng_category: valNg > 0 ? ngCategory : null,
+        auto_crush: valNg > 0 ? autoCrushNg : false,
+        regrind_product_id: autoCrushNg && regrindProductId ? Number(regrindProductId) : null,
+        qty_regrind_resin: autoCrushNg && qtyRegrindResin ? Number(qtyRegrindResin) : 0
       };
 
       const res = await api.express.post("/manufacturing/production-outputs", payload);
       if (res && res.data && res.data.success) {
-        alert("Laporan realisasi hasil produksi berhasil diserahkan!");
+        alert(res.data.message || "Laporan realisasi hasil produksi berhasil diserahkan!");
         setIsModalOpen(false);
         loadData();
       }
@@ -654,6 +678,11 @@ export default function RealisasiProduksiPage() {
                       <td className="px-6 py-5">
                         <div className="font-semibold text-gray-800 text-xs truncate max-w-xs">{log.product_name}</div>
                         <div className="text-[9px] text-gray-400 font-bold uppercase tracking-wider">{log.product_code}</div>
+                        {log.wip_product_code && log.sfg_product_code && log.wip_product_code !== log.sfg_product_code && (
+                          <div className="text-[9px] font-black text-indigo-600 mt-0.5">
+                            {log.wip_product_code} → {log.sfg_product_code}
+                          </div>
+                        )}
                       </td>
                       <td className="px-6 py-5 text-center font-black text-emerald-600 text-xs">
                         {log.qty_ok.toLocaleString()}
@@ -662,11 +691,25 @@ export default function RealisasiProduksiPage() {
                         {log.qty_ng.toLocaleString()}
                       </td>
                       <td className="px-6 py-5 text-xs">
-                        {log.qty_ng > 0 ? (
-                          <div className="space-y-0.5">
+                        {log.qty_ng > 0 || log.ng_disposal_ref ? (
+                          <div className="space-y-1">
                             {log.ng_type && (
                               <span className="px-2 py-0.5 bg-red-50 text-red-600 border border-red-100 rounded text-[9px] font-bold block w-max">
                                 {log.ng_type}
+                              </span>
+                            )}
+                            {log.ng_disposal_ref && (
+                              <span className={`px-2 py-0.5 rounded text-[9px] font-black border block w-max ${
+                                log.ng_disposal_status === "Completed"
+                                  ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                                  : "bg-amber-50 text-amber-700 border-amber-200"
+                              }`}>
+                                {log.ng_disposal_ref} • {log.ng_disposal_status}
+                              </span>
+                            )}
+                            {log.regrind_product_name && (
+                              <span className="text-[9px] font-bold text-purple-700 block">
+                                → {log.regrind_product_name} (+{Number(log.qty_regrind_resin || 0)})
                               </span>
                             )}
                             {log.ng_category && (
@@ -898,6 +941,56 @@ export default function RealisasiProduksiPage() {
                       className="w-full px-4 py-2 bg-white border border-gray-200 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-red-500/20 transition-all h-12 min-h-[48px] resize-none"
                     />
                   </div>
+
+                  <div className="md:col-span-2 pt-2 border-t border-red-100 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-[11px] font-bold text-red-700">
+                        Qty NG otomatis masuk ke Stock NG Gudang Produksi (PROD) & antrian NG Disposal.
+                      </p>
+                      <label className="flex items-center gap-2 text-xs font-black text-purple-800 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={autoCrushNg}
+                          onChange={(e) => setAutoCrushNg(e.target.checked)}
+                          className="rounded text-purple-600 focus:ring-purple-500"
+                        />
+                        <span>Langsung Proses ke Crusher Sekarang</span>
+                      </label>
+                    </div>
+                    {autoCrushNg && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-white p-3 rounded-2xl border border-purple-200">
+                        <div>
+                          <label className="text-[10px] font-black text-purple-700 uppercase block mb-1">Material Hasil Crusher</label>
+                          <select
+                            value={regrindProductId}
+                            onChange={(e) => setRegrindProductId(e.target.value)}
+                            required={autoCrushNg}
+                            className="w-full px-3 py-2 bg-gray-50 border border-purple-200 rounded-xl text-xs font-bold"
+                          >
+                            <option value="">-- Pilih Material Crusher --</option>
+                            {regrindMaterials.map((rm) => (
+                              <option key={rm.id} value={rm.id}>
+                                {rm.product_name} ({rm.product_code})
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="text-[10px] font-black text-purple-700 uppercase block mb-1">Qty Hasil Crusher (Kg/Unit)</label>
+                          <input
+                            type="number"
+                            step="0.0001"
+                            min={0.0001}
+                            value={qtyRegrindResin}
+                            onChange={(e) => setQtyRegrindResin(e.target.value)}
+                            required={autoCrushNg}
+                            placeholder="Contoh: 2.5"
+                            className="w-full px-3 py-2 bg-gray-50 border border-purple-200 rounded-xl text-xs font-black"
+                          />
+                        </div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -982,7 +1075,7 @@ export default function RealisasiProduksiPage() {
                     </table>
                   </div>
                   <p className="text-[10px] text-gray-400 font-bold leading-tight">
-                    * Komponen insert yang selamat (OK) akan dilebur ulang / disalvage di stasiun produksi secara otomatis (net stok 0). Komponen defect (NG) akan mengaktifkan proses replacements untuk dikirim ulang dari gudang bahan baku MATKOM.
+                    * Stok sisa dan komponen NG tetap tercatat di <strong>Gudang Produksi (PROD)</strong>. Jika terjadi NG, sistem otomatis memakai sisa stok OK di PROD terlebih dahulu dan hanya mengajukan permintaan material tambahan apabila NG melebihi sisa yang tersedia.
                   </p>
                 </div>
               )}

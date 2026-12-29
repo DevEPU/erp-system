@@ -20,6 +20,9 @@ interface Shift {
   name: string;
   start_time: string;
   end_time: string;
+  effective_hours?: number;
+  non_effective_hours?: number;
+  default_work_hour_type?: "7_efektif" | "8_overlaps";
   description: string;
   is_active: boolean | number;
 }
@@ -43,6 +46,9 @@ export default function DaftarShiftPage() {
     name: "",
     start_time: "",
     end_time: "",
+    effective_hours: 7,
+    non_effective_hours: 8,
+    default_work_hour_type: "7_efektif",
     description: "",
     is_active: true
   });
@@ -78,6 +84,9 @@ export default function DaftarShiftPage() {
       name: form.name.trim(),
       start_time: form.start_time.includes(":") && form.start_time.split(":").length === 2 ? `${form.start_time}:00` : form.start_time,
       end_time: form.end_time.includes(":") && form.end_time.split(":").length === 2 ? `${form.end_time}:00` : form.end_time,
+      effective_hours: Number(form.effective_hours ?? 7),
+      non_effective_hours: Number(form.non_effective_hours ?? 8),
+      default_work_hour_type: form.default_work_hour_type || "7_efektif",
       description: form.description.trim(),
       is_active: form.is_active ? 1 : 0
     };
@@ -113,6 +122,9 @@ export default function DaftarShiftPage() {
       name: shiftItem.name,
       start_time: formatTimeForInput(shiftItem.start_time),
       end_time: formatTimeForInput(shiftItem.end_time),
+      effective_hours: Number(shiftItem.effective_hours ?? 7),
+      non_effective_hours: Number(shiftItem.non_effective_hours ?? 8),
+      default_work_hour_type: shiftItem.default_work_hour_type === "8_overlaps" ? "8_overlaps" : "7_efektif",
       description: shiftItem.description || "",
       is_active: Number(shiftItem.is_active) === 1
     });
@@ -191,6 +203,9 @@ export default function DaftarShiftPage() {
                 name: "",
                 start_time: "",
                 end_time: "",
+                effective_hours: 7,
+                non_effective_hours: 8,
+                default_work_hour_type: "7_efektif",
                 description: "",
                 is_active: true
               });
@@ -245,6 +260,7 @@ export default function DaftarShiftPage() {
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-24">ID</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-56">Nama Shift</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest w-48">Jam Kerja</th>
+                    <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest text-center w-52">Pilihan Jam (Efektif / Overlaps)</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest">Keterangan</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest text-center w-32">Status</th>
                     <th className="px-6 py-4 text-[10px] font-black text-gray-400 uppercase tracking-widest text-center w-24">Ubah</th>
@@ -260,7 +276,7 @@ export default function DaftarShiftPage() {
                     ))
                   ) : paginatedShifts.length === 0 ? (
                     <tr>
-                      <td colSpan={7} className="px-6 py-20 text-center font-bold text-gray-400 uppercase tracking-widest text-sm bg-gray-50/30">
+                      <td colSpan={8} className="px-6 py-20 text-center font-bold text-gray-400 uppercase tracking-widest text-sm bg-gray-50/30">
                         Tidak Ada Daftar Shift
                       </td>
                     </tr>
@@ -281,6 +297,16 @@ export default function DaftarShiftPage() {
                         <span className="px-2.5 py-1 bg-gray-100 rounded-lg text-gray-600">
                           {formatTimeDisplay(shiftItem.start_time)} - {formatTimeDisplay(shiftItem.end_time)}
                         </span>
+                      </td>
+                      <td className="px-6 py-4.5 text-center">
+                        <div className="flex flex-wrap justify-center gap-1">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${shiftItem.default_work_hour_type !== "8_overlaps" ? "bg-emerald-100 text-emerald-700 border border-emerald-200" : "bg-gray-100 text-gray-500"}`}>
+                            {Number(shiftItem.effective_hours ?? 7)} Jam (Efektif)
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${shiftItem.default_work_hour_type === "8_overlaps" ? "bg-amber-100 text-amber-800 border border-amber-200" : "bg-gray-100 text-gray-500"}`}>
+                            {Number(shiftItem.non_effective_hours ?? 8)} Jam (Overlaps)
+                          </span>
+                        </div>
                       </td>
                       <td className="px-6 py-4.5 text-xs text-gray-400 font-semibold max-w-sm truncate" title={shiftItem.description}>
                         {shiftItem.description || "-"}
@@ -402,6 +428,48 @@ export default function DaftarShiftPage() {
                   className="w-full px-4 py-3 bg-gray-50 border border-gray-100 rounded-xl text-xs font-bold outline-none"
                 />
               </div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[10px] font-black text-emerald-600 uppercase tracking-widest">Jam Kerja Efektif (Jam)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1"
+                  max="24"
+                  value={form.effective_hours ?? 7}
+                  onChange={(e) => setForm(prev => ({ ...prev, effective_hours: Number(e.target.value) }))}
+                  required
+                  className="w-full px-4 py-3 bg-emerald-50/50 border border-emerald-100 rounded-xl text-xs font-black text-emerald-800 outline-none"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[10px] font-black text-amber-600 uppercase tracking-widest">Jam Non-Efektif / Overlaps (Jam)</label>
+                <input
+                  type="number"
+                  step="0.5"
+                  min="1"
+                  max="24"
+                  value={form.non_effective_hours ?? 8}
+                  onChange={(e) => setForm(prev => ({ ...prev, non_effective_hours: Number(e.target.value) }))}
+                  required
+                  className="w-full px-4 py-3 bg-amber-50/50 border border-amber-100 rounded-xl text-xs font-black text-amber-800 outline-none"
+                />
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1.5">
+              <label className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Default Pilihan Jam Kerja di MPP</label>
+              <select
+                value={form.default_work_hour_type || "7_efektif"}
+                onChange={(e) => setForm(prev => ({ ...prev, default_work_hour_type: e.target.value as "7_efektif" | "8_overlaps" }))}
+                className="w-full px-4 py-3 bg-gray-50 border border-gray-100 rounded-xl text-xs font-bold outline-none"
+              >
+                <option value="7_efektif">{Number(form.effective_hours ?? 7)} Jam (Efektif)</option>
+                <option value="8_overlaps">{Number(form.non_effective_hours ?? 8)} Jam (Overlaps)</option>
+              </select>
             </div>
 
             <div className="flex flex-col gap-1.5">

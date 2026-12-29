@@ -402,7 +402,17 @@ exports.bulkCreateReceiptsFromSchedule = async (req, res) => {
 // 3. GET /api/receipt-by-schedule
 exports.getReceiptsFromSchedule = async (req, res) => {
     try {
-        const { search, page = 1, limit = 10 } = req.query;
+        const {
+            search,
+            status,
+            month,
+            year,
+            supplier_id,
+            sort_key = 'id',
+            sort_order = 'desc',
+            page = 1,
+            limit = 10
+        } = req.query;
         const pageNum = Math.max(1, parseInt(page) || 1);
         const limitNum = Math.max(1, parseInt(limit) || 10);
         const offsetNum = (pageNum - 1) * limitNum;
@@ -414,14 +424,51 @@ exports.getReceiptsFromSchedule = async (req, res) => {
             whereClause += " AND (gr.reference LIKE ? OR s.supplier_name LIKE ? OR gr.note LIKE ?)";
             params.push(`%${search}%`, `%${search}%`, `%${search}%`);
         }
+        if (status && status !== 'all') {
+            whereClause += " AND gr.status = ?";
+            params.push(status);
+        }
+        if (month && month !== 'all') {
+            whereClause += " AND MONTH(gr.date) = ?";
+            params.push(parseInt(month, 10));
+        }
+        if (year && year !== 'all') {
+            whereClause += " AND YEAR(gr.date) = ?";
+            params.push(parseInt(year, 10));
+        }
+        if (supplier_id && supplier_id !== 'all') {
+            whereClause += " AND gr.supplier_id = ?";
+            params.push(parseInt(supplier_id, 10));
+        }
+
+        const sortKeyMap = {
+            id: 'gr.id',
+            date: 'gr.date',
+            reference: 'gr.reference',
+            supplier_name: 's.supplier_name',
+            item_count: 'item_count',
+            total_qty_ok: 'total_qty_ok',
+            total_qty_ng: 'total_qty_ng'
+        };
+        const orderCol = sortKeyMap[sort_key] || 'gr.id';
+        const orderDir = String(sort_order).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
 
         const countQuery = `
-            SELECT COUNT(*) as count 
+            SELECT COUNT(*) as count,
+                   SUM(CASE WHEN gr.status = 'Pending' THEN 1 ELSE 0 END) as pending_count,
+                   COALESCE((
+                       SELECT SUM(CASE WHEN COALESCE(grd.qty_ok, 0) > 0 THEN grd.qty_ok WHEN gr2.status = 'Completed' THEN grd.qty_received ELSE 0 END)
+                       FROM goods_receipt_details grd
+                       JOIN goods_receipts gr2 ON grd.gr_id = gr2.id
+                       LEFT JOIN suppliers s2 ON gr2.supplier_id = s2.id
+                       ${whereClause.replace(/\bgr\./g, 'gr2.').replace(/\bs\./g, 's2.')}
+                   ), 0) as total_qty_ok_all
             FROM goods_receipts gr
             LEFT JOIN suppliers s ON gr.supplier_id = s.id
             ${whereClause}
         `;
-        const [[{ count }]] = await db.query(countQuery, params);
+        const [[summaryRow]] = await db.query(countQuery, [...params, ...params]);
+        const count = Number(summaryRow?.count || 0);
 
         const dataQuery = `
             SELECT gr.*, s.supplier_name, s.supplier_code,
@@ -432,7 +479,7 @@ exports.getReceiptsFromSchedule = async (req, res) => {
             FROM goods_receipts gr
             LEFT JOIN suppliers s ON gr.supplier_id = s.id
             ${whereClause}
-            ORDER BY gr.id DESC
+            ORDER BY ${orderCol} ${orderDir}, gr.id DESC
             LIMIT ${limitNum} OFFSET ${offsetNum}
         `;
 
@@ -441,8 +488,13 @@ exports.getReceiptsFromSchedule = async (req, res) => {
         return res.json(serialize({
             data: rows,
             totalItems: count,
-            totalPages: Math.ceil(count / limitNum),
-            currentPage: pageNum
+            totalPages: Math.max(1, Math.ceil(count / limitNum)),
+            currentPage: pageNum,
+            summary: {
+                pendingCount: Number(summaryRow?.pending_count || 0),
+                totalQtyOk: Number(summaryRow?.total_qty_ok_all || 0),
+                totalDocs: count
+            }
         }));
     } catch (error) {
         console.error('getReceiptsFromSchedule Error:', error);

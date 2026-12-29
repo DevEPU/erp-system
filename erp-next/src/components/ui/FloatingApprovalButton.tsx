@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { motion, AnimatePresence } from "framer-motion";
 import { Bell, X, Clock, CheckCircle2, XCircle, Wallet, FileText, Package, TrendingUp } from "lucide-react";
@@ -61,10 +61,25 @@ export default function FloatingApprovalButton() {
   const [selectedType, setSelectedType] = useState<string>("all");
   const [approvalTypes, setApprovalTypes] = useState<string[]>([]);
 
-  // Fetch dynamic notifications from backend
-  const fetchNotifications = async (customUser?: any) => {
+  const inFlightRef = useRef(false);
+  const lastFetchAtRef = useRef(0);
+
+  // Fetch dynamic notifications from backend (with in-flight guard & dedupe)
+  const fetchNotifications = useCallback(async (customUser?: any, force = false) => {
     const activeUser = customUser || user || (typeof window !== "undefined" ? JSON.parse(localStorage.getItem("user") || "null") : null);
-    if (!activeUser) return;
+    if (!activeUser?.id) return;
+    if (
+      activeUser.email === "admin@epu.com" ||
+      activeUser.role_names?.includes("Admin") ||
+      (activeUser as any)?.role?.name === "Admin"
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (inFlightRef.current) return;
+    if (!force && now - lastFetchAtRef.current < 15000) return;
+    inFlightRef.current = true;
+    lastFetchAtRef.current = now;
     try {
       let resData: any = null;
       try {
@@ -114,34 +129,44 @@ export default function FloatingApprovalButton() {
       }
     } catch (error) {
       console.error("Failed to fetch approval notifications", error);
+    } finally {
+      inFlightRef.current = false;
     }
-  };
+  }, [user?.id]);
+
+  const activeUserId = user?.id ?? null;
 
   useEffect(() => {
     setMounted(true);
-    const triggerFetch = () => {
+    if (pathname === "/login") return;
+
+    const triggerFetch = (force = false) => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden" && !force) return;
       const activeUser = user || (typeof window !== "undefined" ? JSON.parse(localStorage.getItem("user") || "null") : null);
-      if (activeUser) {
-        fetchNotifications(activeUser);
+      if (activeUser?.id) {
+        fetchNotifications(activeUser, force);
       }
     };
 
-    triggerFetch();
-    const interval = setInterval(triggerFetch, 20000); // refresh every 20s
+    triggerFetch(false);
+    const interval = setInterval(() => triggerFetch(false), 60000); // refresh every 60s when visible
 
-    const handleAuthChange = () => {
-      triggerFetch();
+    const handleAuthChange = () => triggerFetch(true);
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === "visible") triggerFetch(false);
     };
 
     window.addEventListener("auth-change", handleAuthChange);
     window.addEventListener("storage", handleAuthChange);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
 
     return () => {
       clearInterval(interval);
       window.removeEventListener("auth-change", handleAuthChange);
       window.removeEventListener("storage", handleAuthChange);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [user, pathname]);
+  }, [activeUserId, pathname, fetchNotifications]);
 
   const currentUser = user || (typeof window !== "undefined" ? JSON.parse(localStorage.getItem("user") || "null") : null);
   const isAdmin = currentUser?.email === "admin@epu.com" || currentUser?.role_names?.includes("Admin") || (currentUser as any)?.role?.name === "Admin";
@@ -165,19 +190,39 @@ export default function FloatingApprovalButton() {
   const handleNotificationClick = (item: NotificationItem) => {
     setIsOpen(false);
     let tab = "budget";
-    const nameLower = (item.approval_name || "").toLowerCase();
-    const codeLower = (item.approval_code || "").toLowerCase();
-    if (nameLower.includes("purchase") || codeLower === "pr" || nameLower.includes("over budget")) {
+    const nameLower = (item.approval_name || "").trim().toLowerCase();
+    const codeLower = (item.approval_code || "").trim().toLowerCase();
+    if (
+      codeLower === "pr" ||
+      codeLower === "ob" ||
+      nameLower === "purchase request" ||
+      nameLower === "over budget"
+    ) {
       tab = "purchase";
-    } else if (nameLower.includes("target") || codeLower === "sales") {
+    } else if (codeLower === "budget" || nameLower === "master budget") {
+      tab = "budget";
+    } else if (codeLower === "sales" || nameLower === "target sales") {
       tab = "target";
-    } else if (nameLower.includes("inventory") || nameLower.includes("master data") || codeLower === "inv_change") {
+    } else if (
+      codeLower === "inv_change" ||
+      codeLower === "mdp" ||
+      codeLower === "inv_new" ||
+      nameLower === "master inventory" ||
+      nameLower === "master data product" ||
+      nameLower === "approval inventory (produk baru)" ||
+      nameLower === "perubahan master data inventory" ||
+      nameLower === "product change request"
+    ) {
       tab = "inv_change";
-    } else if (nameLower.includes("product") && codeLower !== "mpp") {
+    } else if (codeLower === "product" || nameLower === "product request") {
       tab = "product";
-    } else if (codeLower === "mpp" || nameLower.includes("mpp") || nameLower.includes("jadwal produksi")) {
+    } else if (
+      codeLower === "mpp" ||
+      nameLower === "mpp" ||
+      nameLower === "mpp (jadwal produksi)"
+    ) {
       tab = "mpp";
-    } else if (nameLower.includes("mrp")) {
+    } else if (codeLower === "mrp" || nameLower === "mrp") {
       router.push("/manufacturing/mrp");
       return;
     } else if (item.approval_code) {
@@ -221,7 +266,13 @@ export default function FloatingApprovalButton() {
       <div className="flex flex-col items-end">
         {/* Trigger Pill Button */}
         <button
-          onClick={() => setIsOpen((prev) => !prev)}
+          onClick={() => {
+            setIsOpen((prev) => {
+              const next = !prev;
+              if (next) fetchNotifications(undefined, true);
+              return next;
+            });
+          }}
           className={`
             flex items-center gap-2 px-3.5 py-1.5 rounded-full shadow-lg border transition-all duration-200 select-none
             ${isOpen

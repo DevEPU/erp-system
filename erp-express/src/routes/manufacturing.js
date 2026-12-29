@@ -41,6 +41,12 @@ router.get('/material-issuances', auth, manufacturingController.getMaterialIssua
 router.post('/material-issuances', auth, manufacturingController.createMaterialIssuance);
 router.put('/material-issuances/:id/release', auth, manufacturingController.releaseMaterialIssuance);
 
+// PREP Warehouse, Material Mixing & PREP → PROD Dispatch
+router.get('/prep-stocks', auth, manufacturingController.getPrepStocks);
+router.get('/material-mixing', auth, manufacturingController.getMixingBatches);
+router.post('/material-mixing', auth, manufacturingController.createMixingBatch);
+router.post('/prep-to-prod', auth, manufacturingController.dispatchPrepToProd);
+
 // Bill of Materials (BOM)
 router.get('/boms', auth, manufacturingController.getBOMs);
 router.get('/boms/:id', auth, manufacturingController.getBOMDetail);
@@ -113,6 +119,7 @@ router.delete('/machine-categories/:id', auth, machineController.deleteMachineCa
 // Production Lines
 router.get('/production-lines', auth, machineController.getProductionLines);
 router.post('/production-lines', auth, machineController.createProductionLine);
+router.put('/production-lines/:id', auth, machineController.updateProductionLine);
 router.delete('/production-lines/:id', auth, machineController.deleteProductionLine);
 
 

@@ -24,13 +24,13 @@ import {
 // Initial stats state template
 const initialStats = [
   { label: "Total Produk", value: "...", icon: "Boxes", color: "from-blue-500 to-indigo-600", path: "/master-data/products" },
-  { label: "Total Kategori", value: "...", icon: "Tag", color: "from-cyan-500 to-blue-600", path: "/master-data/product-categories" },
-  { label: "Total Gudang", value: "...", icon: "Warehouse", color: "from-amber-500 to-orange-600", path: "/persediaan-barang/gudang" },
-  { label: "Stok Hampir Habis", value: "...", icon: "AlertTriangle", color: "from-red-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
-  { label: "Stok Masuk Hari Ini", value: "...", icon: "PackagePlus", color: "from-emerald-500 to-teal-600", path: "/persediaan-barang/stok-masuk" },
-  { label: "Stok Keluar Hari Ini", value: "...", icon: "PackageMinus", color: "from-rose-500 to-pink-600", path: "/persediaan-barang/stok-keluar" },
-  { label: "Penyesuaian (Bulan Ini)", value: "...", icon: "RefreshCcw", color: "from-purple-500 to-pink-600", path: "/persediaan-barang/penyesuaian" },
-  { label: "Total Nilai Aset", value: "...", icon: "Banknote", color: "from-emerald-400 to-emerald-600", path: "/persediaan-barang/stok-gudang" },
+  { label: "Stok OK (Aktual Qty)", value: "...", icon: "PackagePlus", color: "from-emerald-500 to-teal-600", path: "/persediaan-barang/stok-gudang" },
+  { label: "Stok NG / Karantina", value: "...", icon: "AlertTriangle", color: "from-rose-500 to-red-600", path: "/manufacturing/ng-disposal" },
+  { label: "Stok Hampir Habis", value: "...", icon: "AlertTriangle", color: "from-amber-500 to-orange-600", path: "/persediaan-barang/stok-gudang" },
+  { label: "Stok Masuk Hari Ini", value: "...", icon: "PackagePlus", color: "from-teal-500 to-cyan-600", path: "/supplier-pembelian/penerimaan-barang" },
+  { label: "Stok Keluar Hari Ini", value: "...", icon: "PackageMinus", color: "from-pink-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
+  { label: "Nilai Stok OK (Aktual)", value: "...", icon: "Banknote", color: "from-emerald-400 to-emerald-600", path: "/persediaan-barang/stok-gudang" },
+  { label: "Nilai NG / Hold", value: "...", icon: "RefreshCcw", color: "from-purple-500 to-pink-600", path: "/manufacturing/ng-disposal" },
 ];
 
 export default function PersediaanBarangDashboard() {
@@ -44,14 +44,14 @@ export default function PersediaanBarangDashboard() {
         const data = res.data;
         
         setStats([
-          { label: "Total Produk", value: data.total_products.toString(), icon: "Boxes", color: "from-blue-500 to-indigo-600", path: "/master-data/products" },
-          { label: "Total Kategori", value: data.total_categories.toString(), icon: "Tag", color: "from-cyan-500 to-blue-600", path: "/master-data/product-categories" },
-          { label: "Total Gudang", value: data.total_warehouses.toString(), icon: "Warehouse", color: "from-amber-500 to-orange-600", path: "/persediaan-barang/gudang" },
-          { label: "Stok Hampir Habis", value: data.low_stock.toString(), icon: "AlertTriangle", color: "from-red-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
-          { label: "Stok Masuk Hari Ini", value: data.stock_in_today.toString(), icon: "PackagePlus", color: "from-emerald-500 to-teal-600", path: "/persediaan-barang/stok-masuk" },
-          { label: "Stok Keluar Hari Ini", value: data.stock_out_today.toString(), icon: "PackageMinus", color: "from-rose-500 to-pink-600", path: "/persediaan-barang/stok-keluar" },
-          { label: "Penyesuaian (Bulan Ini)", value: data.adjustments_this_month.toString(), icon: "RefreshCcw", color: "from-purple-500 to-pink-600", path: "/persediaan-barang/penyesuaian" },
-          { label: "Total Nilai Aset", value: `Rp ${Number(data.total_stock_value || 0).toLocaleString('id-ID')}`, icon: "Banknote", color: "from-emerald-400 to-emerald-600", path: "/persediaan-barang/stok-gudang" },
+          { label: "Total Produk", value: `${Number(data.total_products || 0).toLocaleString('id-ID')} SKU`, icon: "Boxes", color: "from-blue-500 to-indigo-600", path: "/master-data/products" },
+          { label: "Stok OK (Aktual Qty)", value: Number(data.total_ok_qty || 0).toLocaleString('id-ID'), icon: "PackagePlus", color: "from-emerald-500 to-teal-600", path: "/persediaan-barang/stok-gudang" },
+          { label: `Stok NG (${data.pending_ng_disposals || 0} Open)`, value: Number(data.total_ng_qty || 0).toLocaleString('id-ID'), icon: "AlertTriangle", color: "from-rose-500 to-red-600", path: "/manufacturing/ng-disposal" },
+          { label: "Stok Hampir Habis", value: Number(data.low_stock || 0).toLocaleString('id-ID'), icon: "AlertTriangle", color: "from-amber-500 to-orange-600", path: "/persediaan-barang/stok-gudang" },
+          { label: "Stok Masuk Hari Ini", value: Number(data.stock_in_today || 0).toLocaleString('id-ID'), icon: "PackagePlus", color: "from-teal-500 to-cyan-600", path: "/supplier-pembelian/penerimaan-barang" },
+          { label: "Stok Keluar Hari Ini", value: Number(data.stock_out_today || 0).toLocaleString('id-ID'), icon: "PackageMinus", color: "from-pink-500 to-rose-600", path: "/persediaan-barang/stok-gudang" },
+          { label: "Nilai Stok OK (Aktual)", value: `Rp ${Number(data.total_stock_value || 0).toLocaleString('id-ID')}`, icon: "Banknote", color: "from-emerald-400 to-emerald-600", path: "/persediaan-barang/stok-gudang" },
+          { label: `Nilai NG (${data.adjustments_this_month || 0} Adj Bln Ini)`, value: `Rp ${Number(data.total_ng_value || 0).toLocaleString('id-ID')}`, icon: "RefreshCcw", color: "from-purple-500 to-pink-600", path: "/manufacturing/ng-disposal" },
         ]);
       } catch (err) {
         console.error("Failed to fetch inventory stats", err);
@@ -175,9 +175,9 @@ export default function PersediaanBarangDashboard() {
               <div className="text-gray-300 flex items-center justify-center animate-pulse"><ArrowRight size={28} strokeWidth={4} /></div>
 
               <WorkflowCard 
-                label="Stok Masuk" 
-                desc="Goods Inward" 
-                path="/persediaan-barang/stok-masuk" 
+                label="Penerimaan Bahan" 
+                desc="BPB / Penerimaan FG" 
+                path="/supplier-pembelian/penerimaan-barang" 
                 icon={PackagePlus} 
                 color="bg-emerald-50 text-emerald-600 border-emerald-100" 
               />
@@ -185,9 +185,9 @@ export default function PersediaanBarangDashboard() {
               <div className="text-gray-300 flex items-center justify-center animate-pulse"><ArrowRight size={28} strokeWidth={4} /></div>
 
               <WorkflowCard 
-                label="Stok Keluar" 
-                desc="Goods Outward" 
-                path="/persediaan-barang/stok-keluar" 
+                label="Stok Gudang (OK/NG)" 
+                desc="Monitoring Stok Aktual" 
+                path="/persediaan-barang/stok-gudang" 
                 icon={PackageMinus} 
                 color="bg-rose-50 text-rose-600 border-rose-100" 
               />
@@ -225,9 +225,16 @@ export default function PersediaanBarangDashboard() {
                 <WorkflowCard 
                   label="Manajemen Gudang" 
                   desc="Lokasi & Rack" 
-                  path="/master-data/warehouses" 
+                  path="/persediaan-barang/gudang" 
                   icon={Warehouse} 
                   color="bg-amber-50 text-amber-600 border-amber-100" 
+                />
+                <WorkflowCard 
+                  label="SJ Balikan & Claim NG" 
+                  desc="Retur & Verifikasi NG" 
+                  path="/persediaan-barang/sj-balikan" 
+                  icon={AlertTriangle} 
+                  color="bg-rose-50 text-rose-600 border-rose-100" 
                 />
             </div>
 
@@ -266,8 +273,9 @@ export default function PersediaanBarangDashboard() {
              <div className="grid grid-cols-1 gap-3">
                  {[
                      { label: "Register New Product", icon: <Plus size={14} />, path: "/master-data/products" },
-                     { label: "Check Stock Balance", icon: <Search size={14} />, path: "/reports/mutasi-stok" },
-                     { label: "New Stock Receipt", icon: <PackagePlus size={14} />, path: "/persediaan-barang/stok-masuk" },
+                     { label: "Cek Saldo Stok Gudang (OK / NG)", icon: <Search size={14} />, path: "/persediaan-barang/stok-gudang" },
+                     { label: "Penerimaan Barang (BPB)", icon: <PackagePlus size={14} />, path: "/supplier-pembelian/penerimaan-barang" },
+                     { label: "Penyelesaian NG & Crusher", icon: <AlertTriangle size={14} />, path: "/manufacturing/ng-disposal" },
                  ].map((act, idx) => (
                      <button 
                         key={idx}

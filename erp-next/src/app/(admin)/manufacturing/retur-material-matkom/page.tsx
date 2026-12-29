@@ -35,6 +35,8 @@ export default function ReturMaterialMatkomPage() {
   const [items, setItems] = useState<any[]>([]);
   const [productSearch, setProductSearch] = useState("");
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+  const [returnCondition, setReturnCondition] = useState<"OK" | "NG" | "Quarantine">("OK");
+  const [requestReplacement, setRequestReplacement] = useState(true);
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -126,6 +128,11 @@ export default function ReturMaterialMatkomPage() {
     }
     setSubmitting(true);
     try {
+      const condTag = returnCondition === "Quarantine"
+        ? "[COND:Quarantine][CAT:Component Reject]"
+        : returnCondition === "NG"
+        ? "[COND:NG][CAT:Kontaminasi Material]"
+        : "[COND:OK]";
       const payload = {
         transfer_type: "PROD_TO_MATKOM_RETURN",
         type_code: "PRD-MAT",
@@ -135,11 +142,14 @@ export default function ReturMaterialMatkomPage() {
         source_reference: selectedWoNumber || null,
         transferred_by: operatorName,
         transfer_date: returnDate,
-        notes: notes || `Pengembalian sisa bahan baku produksi ${selectedWoNumber ? `[WO: ${selectedWoNumber}]` : ""} ke MATKOM`,
+        notes: `${condTag}${requestReplacement && returnCondition === "Quarantine" ? "[REQ_REPLACEMENT]" : ""} ${notes || (returnCondition === "OK" ? "Pengembalian sisa bahan bagus" : returnCondition === "NG" ? "Retur Material NG (Kontaminasi)" : "Retur Component Reject ke Supplier")} ${selectedWoNumber ? `[WO: ${selectedWoNumber}]` : ""}`.trim(),
         items: items.map(it => ({
           product_id: it.product_id,
           qty_sent: Number(it.qty_sent),
           unit: it.unit,
+          source_condition: "OK",
+          stock_condition: returnCondition,
+          ng_category: returnCondition === "Quarantine" ? "Component Reject" : (returnCondition === "NG" ? "Kontaminasi Material" : undefined),
           notes: it.notes
         }))
       };
@@ -149,7 +159,8 @@ export default function ReturMaterialMatkomPage() {
       setSelectedWoId("");
       setSelectedWoNumber("");
       setNotes("");
-      alert("Slip pengembalian sisa material ke MATKOM berhasil dibuat!");
+      setReturnCondition("OK");
+      alert("Slip pengembalian material ke MATKOM berhasil dibuat!");
       fetchTransfers();
     } catch (err: any) {
       console.error("Error creating material return:", err);
@@ -358,8 +369,47 @@ export default function ReturMaterialMatkomPage() {
                 </select>
                 {selectedWoNumber && (
                   <p className="text-[11px] text-blue-700 font-medium">
-                    Sisa material ini dicatat kembali dari pelaksanaan WO: <b>{selectedWoNumber}</b>.
+                    Material ini dicatat kembali dari pelaksanaan WO: <b>{selectedWoNumber}</b>.
                   </p>
+                )}
+              </div>
+
+              {/* Kondisi Barang Kembali: OK vs NG Material (Kontaminasi) vs NG Component (Vendor Claim) */}
+              <div className="p-4 bg-rose-50/50 rounded-2xl border border-rose-100 space-y-3">
+                <label className="text-xs font-black text-rose-900 uppercase tracking-widest block">
+                  Kategori & Kondisi Material Kembali ke MATKOM
+                </label>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {[
+                    { key: "OK", label: "Sisa Bagus (OK)", desc: "Masuk Actual Stock OK" },
+                    { key: "NG", label: "Material Kontaminasi (NG)", desc: "Masuk Stock NG & Disposal" },
+                    { key: "Quarantine", label: "Component Reject", desc: "Karantina + Vendor Claim" }
+                  ].map((opt) => (
+                    <button
+                      type="button"
+                      key={opt.key}
+                      onClick={() => setReturnCondition(opt.key as any)}
+                      className={`p-3 rounded-xl border text-left transition-all ${
+                        returnCondition === opt.key
+                          ? "bg-white border-rose-500 ring-2 ring-rose-200 shadow-sm"
+                          : "bg-white/70 border-gray-200 hover:border-rose-300"
+                      }`}
+                    >
+                      <p className="text-xs font-black text-gray-900">{opt.label}</p>
+                      <p className="text-[10px] font-semibold text-gray-500 mt-0.5">{opt.desc}</p>
+                    </button>
+                  ))}
+                </div>
+                {returnCondition === "Quarantine" && (
+                  <label className="flex items-center gap-2 text-xs font-bold text-rose-800 pt-1 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={requestReplacement}
+                      onChange={(e) => setRequestReplacement(e.target.checked)}
+                      className="rounded text-rose-600 focus:ring-rose-500"
+                    />
+                    <span>Otomatis ajukan penggantian komponen baru (Replacement) ke Produksi jika terkait WO</span>
+                  </label>
                 )}
               </div>
 

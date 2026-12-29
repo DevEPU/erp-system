@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { ArrowLeft, Calendar, Loader2, XCircle, AlertTriangle } from "lucide-react";
+import { ArrowLeft, Calendar, Loader2, XCircle, AlertTriangle, Banknote, RefreshCw } from "lucide-react";
 import { useRouter } from "next/navigation";
 import api from "@/lib/api";
 
@@ -9,14 +9,27 @@ interface NGRow {
   part_name: string;
   part_code: string;
   product_id: number;
+  sources?: string[];
   total: number;
   [key: string]: any;
+}
+
+interface NGSummary {
+  total_ng_value: number;
+  pending_disposals: number;
+  in_progress_disposals: number;
+  completed_disposals: number;
+  crusher_batches: number;
+  total_regrind_kg: number;
+  total_regrind_value: number;
+  total_yield_loss_value: number;
 }
 
 export default function RekapNGPage() {
   const router = useRouter();
   const [loading, setLoading] = useState(true);
   const [data, setData] = useState<NGRow[]>([]);
+  const [summary, setSummary] = useState<NGSummary | null>(null);
   const [days, setDays] = useState(31);
   const [year, setYear] = useState(new Date().getFullYear());
   const [month, setMonth] = useState(new Date().getMonth() + 1);
@@ -25,7 +38,11 @@ export default function RekapNGPage() {
     setLoading(true);
     try {
       const res = await api.express.get(`/reports/rekap-ng?year=${year}&month=${month}`);
-      if (res.data?.success) { setData(res.data.data); setDays(res.data.meta.days); }
+      if (res.data?.success) {
+        setData(res.data.data);
+        setDays(res.data.meta.days);
+        setSummary(res.data.meta.summary || null);
+      }
     } catch (err) { console.error(err); }
     finally { setLoading(false); }
   };
@@ -58,18 +75,32 @@ export default function RekapNGPage() {
         </div>
       </div>
 
-      <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
         <div className="bg-white rounded-2xl border border-gray-100 p-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-red-500 to-rose-600 flex items-center justify-center"><XCircle size={18} className="text-white" /></div>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-red-500 to-rose-600 flex items-center justify-center shrink-0"><XCircle size={18} className="text-white" /></div>
           <div><p className="text-lg font-black text-gray-900">{data.length}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Part Defect</p></div>
         </div>
         <div className="bg-white rounded-2xl border border-gray-100 p-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center"><AlertTriangle size={18} className="text-white" /></div>
-          <div><p className="text-lg font-black text-gray-900">{grandTotal.toLocaleString("id-ID")}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Total NG</p></div>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-amber-500 to-orange-600 flex items-center justify-center shrink-0"><AlertTriangle size={18} className="text-white" /></div>
+          <div><p className="text-lg font-black text-gray-900">{grandTotal.toLocaleString("id-ID")}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Total NG (Pcs)</p></div>
+        </div>
+        <div className="bg-white rounded-2xl border border-gray-100 p-4 flex items-center gap-3 cursor-pointer hover:border-rose-200 transition" onClick={() => router.push("/manufacturing/ng-disposal")}>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-rose-500 to-pink-600 flex items-center justify-center shrink-0"><Banknote size={18} className="text-white" /></div>
+          <div className="overflow-hidden">
+            <p className="text-sm font-black text-gray-900 truncate">Rp {Number(summary?.total_ng_value || 0).toLocaleString("id-ID")}</p>
+            <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Nilai NG ({summary?.pending_disposals || 0} Pending)</p>
+          </div>
+        </div>
+        <div className="bg-white rounded-2xl border border-gray-100 p-4 flex items-center gap-3 cursor-pointer hover:border-emerald-200 transition" onClick={() => router.push("/persediaan-barang/penerimaan-crusher")}>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 flex items-center justify-center shrink-0"><RefreshCw size={18} className="text-white" /></div>
+          <div className="overflow-hidden">
+            <p className="text-sm font-black text-gray-900 truncate">{Number(summary?.total_regrind_kg || 0).toLocaleString("id-ID")} Kg</p>
+            <p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Crusher • Rp {Number(summary?.total_regrind_value || 0).toLocaleString("id-ID")}</p>
+          </div>
         </div>
         <div className="bg-white rounded-2xl border border-gray-100 p-4 flex items-center gap-3">
-          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center"><Calendar size={18} className="text-white" /></div>
-          <div><p className="text-lg font-black text-gray-900">{days}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Hari</p></div>
+          <div className="w-10 h-10 rounded-xl bg-gradient-to-br from-sky-500 to-blue-600 flex items-center justify-center shrink-0"><Calendar size={18} className="text-white" /></div>
+          <div><p className="text-lg font-black text-gray-900">{summary?.completed_disposals || 0} / {(summary?.pending_disposals || 0) + (summary?.in_progress_disposals || 0) + (summary?.completed_disposals || 0)}</p><p className="text-[9px] font-bold text-gray-400 uppercase tracking-widest">Disposal Selesai</p></div>
         </div>
       </div>
 
@@ -93,9 +124,16 @@ export default function RekapNGPage() {
               <tbody>
                 {data.map((row, idx) => (
                   <tr key={idx} className="border-b border-gray-50 hover:bg-red-50/30 transition">
-                    <td className="sticky left-0 bg-white z-10 px-3 py-2 font-bold text-gray-800 truncate max-w-[200px]" title={row.part_name}>
+                    <td className="sticky left-0 bg-white z-10 px-3 py-2 font-bold text-gray-800 truncate max-w-[220px]" title={row.part_name}>
                       {row.part_name}
                       <span className="block text-[9px] text-gray-400">{row.part_code}</span>
+                      {row.sources && row.sources.length > 0 && (
+                        <div className="flex flex-wrap gap-1 mt-0.5">
+                          {row.sources.map((src, sIdx) => (
+                            <span key={sIdx} className="px-1.5 py-0.2 rounded bg-rose-50 text-rose-600 text-[8px] font-bold">{src}</span>
+                          ))}
+                        </div>
+                      )}
                     </td>
                     {Array.from({ length: days }, (_, i) => {
                       const val = row[`d${i + 1}`] || 0;

@@ -1,7 +1,7 @@
 "use client";
 
-import { useState, useEffect } from "react";
-import { X, Package, Warehouse, Info, Tag, ClipboardList, TrendingUp, History, Download, Calendar, DollarSign, Search, Building2, Users, Layers, ShieldCheck, Edit } from "lucide-react";
+import { useState, useEffect, useRef } from "react";
+import { X, Package, Warehouse, Info, Tag, ClipboardList, TrendingUp, History, Download, Calendar, DollarSign, Search, Building2, Users, Layers, ShieldCheck, Edit, AlertTriangle, Flame, ChevronRight, ArrowRight } from "lucide-react";
 import api from "@/lib/api";
 import GoodsReceiptModal from "../supplier-pembelian/GoodsReceiptModal";
 
@@ -17,10 +17,24 @@ type ProductUnit = {
 };
 
 type ProductLocation = {
+  warehouse_id?: number | string;
   warehouse_name: string;
   warehouse_short_name?: string;
+  warehouse_code?: string;
   aisle: string;
   stock: number;
+  ng_stock?: number;
+  hold_stock?: number;
+  quarantine_stock?: number;
+  total_non_ok?: number;
+  ng_value?: number;
+  conditions?: {
+    ok: number;
+    ng: number;
+    hold: number;
+    quarantine: number;
+  };
+  ng_items?: any[];
   min_qty: number;
   max_qty: number;
   hpp?: number;
@@ -32,6 +46,8 @@ type Product = {
   product_code?: string;
   product_type?: string;
   bom_code?: string;
+  std_packaging_qty?: number;
+  std_packaging_unit?: string;
   category_id?: number;
   product_stock_alert?: number;
   category?: { category_name: string };
@@ -64,14 +80,18 @@ type ProductDetailModalProps = {
   onClose: () => void;
   product: Product | null;
   onEdit?: (product: any) => void;
+  initialFocusNg?: boolean;
+  onOpenNgManager?: (productId: number) => void;
 };
 
-export default function ProductDetailModal({ isOpen, onClose, product: productProp, onEdit }: ProductDetailModalProps) {
+export default function ProductDetailModal({ isOpen, onClose, product: productProp, onEdit, initialFocusNg = false, onOpenNgManager }: ProductDetailModalProps) {
   const [activeTab, setActiveTab] = useState<"persediaan" | "transaksi">("persediaan");
   const [transactions, setTransactions] = useState<any[]>([]);
   const [stats, setStats] = useState<any>(null);
   const [loadingTransactions, setLoadingTransactions] = useState(false);
   const [selectedGR, setSelectedGR] = useState<number | null>(null);
+  const [selectedNgWarehouseId, setSelectedNgWarehouseId] = useState<number | null>(null);
+  const ngSectionRef = useRef<HTMLDivElement | null>(null);
 
   const [detailProduct, setDetailProduct] = useState<any | null>(null);
   const [loadingDetail, setLoadingDetail] = useState(false);
@@ -145,11 +165,30 @@ export default function ProductDetailModal({ isOpen, onClose, product: productPr
     };
 
     if (isOpen && productProp) {
+      setActiveTab("persediaan");
+      setSelectedNgWarehouseId(null);
       fetchDetail();
     } else {
       setDetailProduct(null);
+      setSelectedNgWarehouseId(null);
     }
   }, [isOpen, productProp]);
+
+  useEffect(() => {
+    if (!isOpen || !detailProduct) return;
+    const ngLocs = (detailProduct.locations || []).filter(
+      (l: any) => (Number(l.ng_stock || 0) + Number(l.quarantine_stock || 0) + Number(l.hold_stock || 0)) > 0
+    );
+    if (ngLocs.length > 0 && selectedNgWarehouseId === null) {
+      setSelectedNgWarehouseId(Number(ngLocs[0].warehouse_id));
+    }
+    if (initialFocusNg) {
+      setActiveTab("persediaan");
+      setTimeout(() => {
+        ngSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+      }, 150);
+    }
+  }, [isOpen, detailProduct, initialFocusNg]);
 
   useEffect(() => {
     if (isOpen && productProp && activeTab === "transaksi") {
@@ -275,16 +314,344 @@ export default function ProductDetailModal({ isOpen, onClose, product: productPr
               </div>
             </div>
             
-            <div className="grid grid-cols-2 md:grid-cols-1 gap-3 shrink-0">
-              <div className="bg-emerald-50 p-4 rounded-[1.5rem] border border-emerald-100 text-center min-w-[140px]">
-                <p className="text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-1">Total Stok</p>
+            <div className="grid grid-cols-2 gap-3 shrink-0">
+              <div className="bg-emerald-50 p-4 rounded-[1.5rem] border border-emerald-100 text-center min-w-[135px]">
+                <p className="text-[10px] font-black text-emerald-600 uppercase tracking-widest mb-1">Total Stok (OK)</p>
                 <p className="text-2xl font-black text-emerald-700">{Math.round(product.product_quantity || 0)} <span className="text-xs">{product.product_unit}</span></p>
+                {Number(product.actual_value || 0) > 0 && (
+                  <p className="text-[10px] font-bold text-emerald-600/80 mt-0.5">
+                    Rp {Math.round(Number(product.actual_value)).toLocaleString('id-ID')}
+                  </p>
+                )}
               </div>
+
+              {(() => {
+                const totalNgAll = Number(product.total_ng_qty || 0) + Number(product.total_quarantine_qty || 0) + Number(product.total_hold_qty || 0);
+                const ngWarehousesCount = (product.locations || []).filter(
+                  (l: any) => (Number(l.ng_stock || 0) + Number(l.quarantine_stock || 0) + Number(l.hold_stock || 0)) > 0
+                ).length;
+                return (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setActiveTab("persediaan");
+                      setTimeout(() => ngSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 50);
+                    }}
+                    className={`p-4 rounded-[1.5rem] border text-center min-w-[135px] transition-all cursor-pointer ${
+                      totalNgAll > 0
+                        ? "bg-red-50 border-red-200 hover:bg-red-100/70 shadow-sm"
+                        : "bg-gray-50 border-gray-200 hover:bg-gray-100/70"
+                    }`}
+                  >
+                    <p className={`text-[10px] font-black uppercase tracking-widest mb-1 ${totalNgAll > 0 ? "text-red-600" : "text-gray-400"}`}>
+                      Total NG
+                    </p>
+                    <p className={`text-2xl font-black ${totalNgAll > 0 ? "text-red-700" : "text-gray-400"}`}>
+                      {Math.round(totalNgAll)} <span className="text-xs">{product.product_unit}</span>
+                    </p>
+                    {totalNgAll > 0 ? (
+                      <p className="text-[10px] font-bold text-red-600 mt-0.5">
+                        {ngWarehousesCount} gudang • Rp {Math.round(Number(product.ng_value || 0)).toLocaleString('id-ID')}
+                      </p>
+                    ) : (
+                      <p className="text-[10px] font-bold text-gray-400 mt-0.5">0 gudang</p>
+                    )}
+                  </button>
+                );
+              })()}
             </div>
           </div>
 
           {activeTab === "persediaan" ? (
             <>
+              {/* SECTION 0: Distribusi Stock NG per Gudang & Detail NG */}
+              {(() => {
+                const allLocs: any[] = product.locations || [];
+                const ngWarehouses = allLocs.filter(
+                  (l: any) => (Number(l.ng_stock || 0) + Number(l.quarantine_stock || 0) + Number(l.hold_stock || 0)) > 0
+                );
+                const selectedWh = allLocs.find((l: any) => Number(l.warehouse_id) === Number(selectedNgWarehouseId)) || null;
+                const totalNgAll = Number(product.total_ng_qty || 0) + Number(product.total_quarantine_qty || 0) + Number(product.total_hold_qty || 0);
+
+                const whDisposals = selectedWh
+                  ? (product.ng_disposals || []).filter(
+                      (d: any) =>
+                        Number(d.source_warehouse_id) === Number(selectedWh.warehouse_id) ||
+                        (!d.source_warehouse_id && Number(selectedWh.warehouse_id) === 2 && d.source_type === "Production_NG")
+                    )
+                  : [];
+                const whCrusherLogs = selectedWh
+                  ? (product.crusher_logs || []).filter(
+                      (cl: any) =>
+                        !cl.source_warehouse_id ||
+                        Number(cl.source_warehouse_id) === Number(selectedWh.warehouse_id)
+                    )
+                  : [];
+
+                return (
+                  <div ref={ngSectionRef} className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <div className="w-1.5 h-6 bg-red-600 rounded-full"></div>
+                        <h4 className="text-sm font-black text-gray-800 uppercase tracking-wider flex items-center gap-2">
+                          <AlertTriangle size={16} className="text-red-600" />
+                          Distribusi Stock NG per Gudang
+                        </h4>
+                        <span className={`text-[10px] font-black px-3 py-1 rounded-full border uppercase tracking-widest ${
+                          totalNgAll > 0 ? "bg-red-50 text-red-700 border-red-200" : "bg-gray-50 text-gray-500 border-gray-200"
+                        }`}>
+                          Total NG: {totalNgAll.toLocaleString('id-ID')} {product.product_unit} • Rp {Math.round(Number(product.ng_value || 0)).toLocaleString('id-ID')}
+                        </span>
+                      </div>
+
+                      {onOpenNgManager && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenNgManager(product.id)}
+                          className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-red-600 to-purple-600 hover:from-red-700 hover:to-purple-700 text-white text-[11px] font-black shadow-sm transition-all cursor-pointer"
+                        >
+                          <Flame size={13} />
+                          <span>Kelola & Proses NG / Crusher</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="bg-red-50/30 rounded-3xl border border-red-100 p-5 space-y-4">
+                      {ngWarehouses.length > 0 ? (
+                        <>
+                          <p className="text-[11px] font-bold text-gray-600">
+                            Klik salah satu kartu gudang di bawah ini untuk melihat detail batch, alasan, riwayat disposal, dan konversi Crusher untuk gudang tersebut:
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                            {ngWarehouses.map((loc: any) => {
+                              const whNgTotal = Number(loc.ng_stock || 0) + Number(loc.quarantine_stock || 0) + Number(loc.hold_stock || 0);
+                              const isSelected = Number(selectedNgWarehouseId) === Number(loc.warehouse_id);
+                              return (
+                                <button
+                                  type="button"
+                                  key={`ng-wh-${loc.warehouse_id}`}
+                                  onClick={() => setSelectedNgWarehouseId(isSelected ? null : Number(loc.warehouse_id))}
+                                  className={`text-left p-4 rounded-2xl border transition-all cursor-pointer ${
+                                    isSelected
+                                      ? "bg-white border-red-500 ring-2 ring-red-200 shadow-md"
+                                      : "bg-white/90 border-red-200/70 hover:border-red-400 hover:shadow-sm"
+                                  }`}
+                                >
+                                  <div className="flex items-start justify-between gap-2">
+                                    <div>
+                                      <p className="text-xs font-black text-gray-900">
+                                        {loc.warehouse_name}
+                                        {loc.warehouse_short_name ? ` (${loc.warehouse_short_name})` : ""}
+                                      </p>
+                                      <p className="text-[10px] font-bold text-gray-400 mt-0.5">
+                                        Stok OK: {Math.round(loc.stock || 0)} {product.product_unit}
+                                      </p>
+                                    </div>
+                                    <span className="px-2.5 py-1 rounded-xl bg-red-600 text-white text-xs font-black shrink-0">
+                                      {whNgTotal} NG
+                                    </span>
+                                  </div>
+
+                                  <div className="flex flex-wrap items-center justify-between gap-2 mt-3 pt-2.5 border-t border-red-50">
+                                    <div className="flex flex-wrap gap-1">
+                                      {Number(loc.ng_stock || 0) > 0 && (
+                                        <span className="px-2 py-0.5 rounded bg-red-50 text-red-700 border border-red-200 text-[10px] font-black">
+                                          NG: {loc.ng_stock}
+                                        </span>
+                                      )}
+                                      {Number(loc.quarantine_stock || 0) > 0 && (
+                                        <span className="px-2 py-0.5 rounded bg-orange-50 text-orange-700 border border-orange-200 text-[10px] font-black">
+                                          Quar: {loc.quarantine_stock}
+                                        </span>
+                                      )}
+                                      {Number(loc.hold_stock || 0) > 0 && (
+                                        <span className="px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200 text-[10px] font-black">
+                                          Hold: {loc.hold_stock}
+                                        </span>
+                                      )}
+                                    </div>
+                                    <span className="text-[10px] font-black text-red-600 flex items-center gap-0.5">
+                                      {isSelected ? "Tutup Detail" : "Lihat Detail NG"} <ChevronRight size={12} />
+                                    </span>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      ) : (
+                        <div className="bg-white rounded-2xl border border-dashed border-gray-200 p-5 text-center">
+                          <p className="text-xs font-bold text-gray-500">
+                            Saat ini tidak ada Stock NG, Hold, ataupun Quarantine aktif di gudang mana pun untuk produk ini.
+                          </p>
+                        </div>
+                      )}
+
+                      {/* Interactive Warehouse NG Detail Drawer */}
+                      {selectedWh && (
+                        <div className="bg-white rounded-2xl border border-red-200 p-5 shadow-sm space-y-4 animate-in fade-in duration-200">
+                          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-gray-100 pb-3">
+                            <div>
+                              <span className="text-[10px] font-black uppercase tracking-widest text-red-600">
+                                Detail Stock NG di Gudang
+                              </span>
+                              <h5 className="text-base font-black text-gray-900">
+                                {selectedWh.warehouse_name} ({selectedWh.warehouse_short_name || selectedWh.warehouse_code})
+                              </h5>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <span className="px-3 py-1 rounded-xl bg-red-50 text-red-700 border border-red-200 text-xs font-black">
+                                Total NG Gudang: {(Number(selectedWh.ng_stock || 0) + Number(selectedWh.quarantine_stock || 0) + Number(selectedWh.hold_stock || 0)).toLocaleString('id-ID')} {product.product_unit}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedNgWarehouseId(null)}
+                                className="p-1.5 rounded-lg hover:bg-gray-100 text-gray-400"
+                                title="Tutup detail gudang"
+                              >
+                                <X size={16} />
+                              </button>
+                            </div>
+                          </div>
+
+                          {/* 1. Stok Non-OK Aktif (warehouse_stocks) */}
+                          <div className="space-y-2">
+                            <p className="text-[10px] font-black uppercase tracking-widest text-gray-500">
+                              Stok NG / Hold / Quarantine Tersimpan di {selectedWh.warehouse_short_name || selectedWh.warehouse_name}
+                            </p>
+                            {selectedWh.ng_items && selectedWh.ng_items.length > 0 ? (
+                              <div className="overflow-x-auto rounded-xl border border-gray-200">
+                                <table className="w-full text-left border-collapse text-xs">
+                                  <thead>
+                                    <tr className="bg-gray-50 text-[10px] font-black text-gray-500 uppercase tracking-wider border-b border-gray-100">
+                                      <th className="px-4 py-2.5">Kondisi</th>
+                                      <th className="px-4 py-2.5">Supplier / Sumber</th>
+                                      <th className="px-4 py-2.5 text-right">Qty NG</th>
+                                      <th className="px-4 py-2.5 text-right">HPP / Unit</th>
+                                      <th className="px-4 py-2.5 text-right">Total Nilai NG</th>
+                                      <th className="px-4 py-2.5 text-right">Terakhir Update</th>
+                                    </tr>
+                                  </thead>
+                                  <tbody className="divide-y divide-gray-100 font-bold">
+                                    {selectedWh.ng_items.map((item: any, idx: number) => (
+                                      <tr key={`ng-item-${idx}`} className="hover:bg-red-50/30">
+                                        <td className="px-4 py-2.5">
+                                          <span className={`px-2 py-0.5 rounded text-[10px] font-black border ${
+                                            item.stock_condition === "NG"
+                                              ? "bg-red-100 text-red-700 border-red-200"
+                                              : item.stock_condition === "Quarantine"
+                                              ? "bg-orange-100 text-orange-700 border-orange-200"
+                                              : "bg-amber-100 text-amber-700 border-amber-200"
+                                          }`}>
+                                            {item.stock_condition}
+                                          </span>
+                                        </td>
+                                        <td className="px-4 py-2.5 text-gray-700">
+                                          {item.supplier_name || product.supplier?.supplier_name || "Internal / Umum"}
+                                        </td>
+                                        <td className="px-4 py-2.5 text-right font-black text-red-700">
+                                          {Number(item.qty_stock || 0).toLocaleString('id-ID')} {product.product_unit}
+                                        </td>
+                                        <td className="px-4 py-2.5 text-right text-gray-600">
+                                          Rp {Math.round(Number(item.unit_cost || 0)).toLocaleString('id-ID')}
+                                        </td>
+                                        <td className="px-4 py-2.5 text-right font-black text-red-700">
+                                          Rp {Math.round(Number(item.total_value || 0)).toLocaleString('id-ID')}
+                                        </td>
+                                        <td className="px-4 py-2.5 text-right text-[11px] text-gray-400">
+                                          {item.updated_at ? new Date(item.updated_at).toLocaleString('id-ID') : "-"}
+                                        </td>
+                                      </tr>
+                                    ))}
+                                  </tbody>
+                                </table>
+                              </div>
+                            ) : (
+                              <p className="text-xs font-bold text-gray-400 italic py-2">
+                                Tidak ada saldo NG aktif saat ini di gudang ini (sudah selesai diproses atau 0).
+                              </p>
+                            )}
+                          </div>
+
+                          {/* 2. Dokumen / Tiket Penanganan NG di Gudang ini */}
+                          <div className="space-y-2">
+                            <p className="text-[10px] font-black uppercase tracking-widest text-gray-500">
+                              Dokumen Penyelesaian & Sumber NG ({whDisposals.length})
+                            </p>
+                            {whDisposals.length > 0 ? (
+                              <div className="space-y-2 max-h-56 overflow-y-auto">
+                                {whDisposals.map((d: any) => (
+                                  <div key={`wh-disp-${d.id}`} className="p-3 rounded-xl border border-gray-200 bg-gray-50/50 text-xs flex flex-col gap-1.5">
+                                    <div className="flex flex-wrap items-center justify-between gap-2">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-black text-gray-900">{d.reference_no}</span>
+                                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                          d.status === "Completed"
+                                            ? "bg-emerald-100 text-emerald-700"
+                                            : "bg-amber-100 text-amber-700"
+                                        }`}>
+                                          {d.status}
+                                        </span>
+                                        <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-700 text-[10px] font-bold">
+                                          {d.source_type}
+                                        </span>
+                                        {d.wo_reference && (
+                                          <span className="text-[10px] font-mono font-bold text-gray-500">WO: {d.wo_reference}</span>
+                                        )}
+                                      </div>
+                                      <span className="font-black text-red-700">
+                                        {Number(d.qty || 0).toLocaleString('id-ID')} {d.original_product_unit || product.product_unit} • Rp {Math.round(Number(d.ng_total_value || 0)).toLocaleString('id-ID')}
+                                      </span>
+                                    </div>
+                                    <div className="text-[11px] text-gray-600 flex flex-wrap items-center gap-x-4 gap-y-1">
+                                      <span>Tindakan: <strong className="text-gray-800">{d.action_taken || "-"}</strong></span>
+                                      {d.reason && <span>Alasan: <strong className="text-gray-800">{d.reason}</strong></span>}
+                                      {d.processed_by_name && <span>Diproses: <strong className="text-gray-800">{d.processed_by_name}</strong></span>}
+                                    </div>
+                                    {d.regrind_product_name && (
+                                      <div className="text-[11px] text-purple-700 font-bold flex items-center gap-1.5 bg-purple-50 px-2.5 py-1 rounded-lg border border-purple-100">
+                                        <ArrowRight size={12} />
+                                        <span>Hasil Crusher: {d.regrind_product_name} (+{Number(d.qty_regrind_resin || 0)} {d.regrind_product_unit || "Kg"} • Rp {Math.round(Number(d.regrind_total_value || 0)).toLocaleString('id-ID')})</span>
+                                      </div>
+                                    )}
+                                    {d.notes && <p className="text-[11px] text-gray-500 italic">Catatan: {d.notes}</p>}
+                                  </div>
+                                ))}
+                              </div>
+                            ) : (
+                              <p className="text-xs font-bold text-gray-400 italic">
+                                Belum ada tiket NG Disposal tercatat khusus untuk gudang ini.
+                              </p>
+                            )}
+                          </div>
+
+                          {/* 3. Log Konversi Crusher terkait */}
+                          {whCrusherLogs.length > 0 && (
+                            <div className="space-y-2">
+                              <p className="text-[10px] font-black uppercase tracking-widest text-purple-700">
+                                Log Konversi Crusher ({whCrusherLogs.length})
+                              </p>
+                              <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                                {whCrusherLogs.map((cl: any) => (
+                                  <div key={`wh-cl-${cl.id}`} className="p-2.5 rounded-xl bg-purple-50/50 border border-purple-100 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                                    <div>
+                                      <span className="font-black text-purple-800">{cl.disposal_reference || `CRH-${cl.id}`}</span>
+                                      <span className="ml-2 text-red-700 font-bold">-{Number(cl.qty_ng_component || 0)} NG (Rp {Math.round(Number(cl.ng_total_value || 0)).toLocaleString('id-ID')})</span>
+                                      <span className="mx-1.5 text-gray-400">→</span>
+                                      <span className="text-emerald-700 font-bold">{cl.regrind_product_name} (+{Number(cl.qty_regrind_resin || 0)} • Rp {Math.round(Number(cl.regrind_total_value || 0)).toLocaleString('id-ID')})</span>
+                                    </div>
+                                    <span className="text-[10px] text-gray-400">{cl.created_at ? new Date(cl.created_at).toLocaleDateString('id-ID') : "-"}</span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
               {/* SECTION 1: Mapping Supplier & Quota Arrangement */}
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
@@ -450,7 +817,14 @@ export default function ProductDetailModal({ isOpen, onClose, product: productPr
                     </div>
                   </div>
                   {/* Empty spacer for alignment */}
-                  <div className="hidden md:block col-span-1"></div>
+                  <div className="col-span-1 space-y-1.5">
+                    <label className="text-[10px] font-black text-sky-600 uppercase tracking-widest ml-1">Standard Packaging (WO)</label>
+                    <div className="px-5 py-3.5 rounded-2xl bg-sky-50/60 border border-sky-200/60 font-black text-sky-800 text-sm shadow-sm">
+                      {Number(product.std_packaging_qty || 0) > 0
+                        ? `${Number(product.std_packaging_qty)} ${product.product_unit || "PCS"} / ${product.std_packaging_unit || "PACK"}`
+                        : "Belum diatur"}
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -464,8 +838,26 @@ export default function ProductDetailModal({ isOpen, onClose, product: productPr
                     </h4>
                     {product.locations && product.locations.length > 0 ? (
                       <div className="space-y-3">
-                        {product.locations.map((loc: any, i: number) => (
-                          <div key={i} className="bg-white p-4 rounded-2xl border border-gray-100 shadow-sm flex flex-col gap-2 transition-all hover:shadow-md">
+                        {product.locations.map((loc: any, i: number) => {
+                          const hasNonOk = (Number(loc.ng_stock || 0) + Number(loc.hold_stock || 0) + Number(loc.quarantine_stock || 0)) > 0;
+                          const isWhSelected = Number(selectedNgWarehouseId) === Number(loc.warehouse_id);
+                          return (
+                          <div
+                            key={i}
+                            onClick={() => {
+                              setSelectedNgWarehouseId(Number(loc.warehouse_id));
+                              if (hasNonOk) {
+                                ngSectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+                              }
+                            }}
+                            className={`bg-white p-4 rounded-2xl border shadow-sm flex flex-col gap-2 transition-all hover:shadow-md cursor-pointer ${
+                              isWhSelected
+                                ? "border-red-400 ring-2 ring-red-100"
+                                : hasNonOk
+                                ? "border-red-200 hover:border-red-300"
+                                : "border-gray-100 hover:border-emerald-200"
+                            }`}
+                          >
                             <div className="flex justify-between items-center">
                               <div>
                                 <p className="text-xs font-black text-gray-800">{loc.warehouse_short_name || loc.warehouse_name}</p>
@@ -491,31 +883,39 @@ export default function ProductDetailModal({ isOpen, onClose, product: productPr
                               </div>
                             </div>
                             {loc.conditions && (
-                              <div className="flex flex-wrap gap-1.5 pt-2 border-t border-gray-50 text-[9px] font-black">
-                                {loc.conditions.ok > 0 && (
-                                  <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/60">
-                                    OK: {loc.conditions.ok}
-                                  </span>
-                                )}
-                                {loc.conditions.ng > 0 && (
-                                  <span className="px-2 py-0.5 rounded-md bg-red-50 text-red-700 border border-red-200/60">
-                                    NG: {loc.conditions.ng}
-                                  </span>
-                                )}
-                                {loc.conditions.hold > 0 && (
-                                  <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200/60">
-                                    Hold: {loc.conditions.hold}
-                                  </span>
-                                )}
-                                {loc.conditions.quarantine > 0 && (
-                                  <span className="px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200/60">
-                                    Quarantine: {loc.conditions.quarantine}
+                              <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-gray-50 text-[9px] font-black">
+                                <div className="flex flex-wrap gap-1.5">
+                                  {loc.conditions.ok > 0 && (
+                                    <span className="px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-700 border border-emerald-200/60">
+                                      OK: {loc.conditions.ok}
+                                    </span>
+                                  )}
+                                  {loc.conditions.ng > 0 && (
+                                    <span className="px-2 py-0.5 rounded-md bg-red-50 text-red-700 border border-red-200/60">
+                                      NG: {loc.conditions.ng}
+                                    </span>
+                                  )}
+                                  {loc.conditions.hold > 0 && (
+                                    <span className="px-2 py-0.5 rounded-md bg-amber-50 text-amber-700 border border-amber-200/60">
+                                      Hold: {loc.conditions.hold}
+                                    </span>
+                                  )}
+                                  {loc.conditions.quarantine > 0 && (
+                                    <span className="px-2 py-0.5 rounded-md bg-orange-50 text-orange-700 border border-orange-200/60">
+                                      Quarantine: {loc.conditions.quarantine}
+                                    </span>
+                                  )}
+                                </div>
+                                {hasNonOk && (
+                                  <span className="text-red-600 flex items-center gap-0.5">
+                                    Klik untuk detail NG <ChevronRight size={10} />
                                   </span>
                                 )}
                               </div>
                             )}
                           </div>
-                        ))}
+                          );
+                        })}
                       </div>
                     ) : (
                       <p className="text-xs font-bold text-gray-400 italic py-4 text-center">Belum ada lokasi gudang yang tercatat</p>
@@ -532,8 +932,44 @@ export default function ProductDetailModal({ isOpen, onClose, product: productPr
                     <div className="space-y-1">
                       <InfoRow label="Harga Beli L1 / Dasar" value={`Rp ${Number(product.product_price || 0).toLocaleString('id-ID')}`} />
                       <InfoRow label="Satuan Utama (UOM)" value={product.product_unit} />
+                      <InfoRow label="Nilai Stok Aktual (OK)" value={`Rp ${Math.round(Number(product.actual_value || 0)).toLocaleString('id-ID')}`} />
+                      <InfoRow label="Total Nilai Stok NG / Quarantine" value={`Rp ${Math.round(Number(product.ng_value || 0)).toLocaleString('id-ID')}`} />
                     </div>
                   </div>
+
+                  {/* NG Disposals & Crusher Conversion History for this Product */}
+                  {((product.ng_disposals && product.ng_disposals.length > 0) || (product.crusher_logs && product.crusher_logs.length > 0)) && (
+                    <div className="bg-red-50/40 rounded-3xl border border-red-100 p-6 space-y-3">
+                      <h4 className="text-[10px] font-black text-red-700 uppercase tracking-widest">
+                        Riwayat Penanganan NG & Konversi Crusher
+                      </h4>
+                      <div className="space-y-2 max-h-56 overflow-y-auto">
+                        {(product.crusher_logs || []).map((cl: any, idx: number) => (
+                          <div key={`cl-${idx}`} className="bg-white p-3 rounded-xl border border-red-100 text-xs flex flex-col gap-1">
+                            <div className="flex items-center justify-between font-bold">
+                              <span className="text-purple-800">{cl.disposal_reference || `Crusher #${cl.id}`}</span>
+                              <span className="text-[10px] text-gray-400">{cl.created_at}</span>
+                            </div>
+                            <div className="text-[11px] text-gray-700">
+                              <span className="font-bold text-red-600">{cl.original_product_name || product.product_name} (-{Number(cl.qty_ng_component || 0)} NG • Rp {Math.round(Number(cl.ng_total_value || 0)).toLocaleString('id-ID')})</span>
+                              {" → "}
+                              <span className="font-bold text-emerald-700">{cl.regrind_product_name || "Material Crusher"} (+{Number(cl.qty_regrind_resin || 0)} • Rp {Math.round(Number(cl.regrind_total_value || 0)).toLocaleString('id-ID')})</span>
+                            </div>
+                          </div>
+                        ))}
+                        {(product.ng_disposals || []).filter((d: any) => d.status !== "Completed").map((d: any, idx: number) => (
+                          <div key={`ngd-${idx}`} className="bg-white p-3 rounded-xl border border-amber-200 text-xs flex items-center justify-between">
+                            <div>
+                              <span className="font-bold text-gray-900">{d.reference_no}</span>
+                              <span className="ml-2 text-[10px] px-2 py-0.5 rounded bg-amber-50 text-amber-700 font-bold">{d.status}</span>
+                              <div className="text-[11px] text-gray-500 mt-0.5">{d.source_type} • {d.action_taken} ({Number(d.qty)} {d.original_product_unit})</div>
+                            </div>
+                            <span className="font-black text-red-600">Rp {Math.round(Number(d.ng_total_value || 0)).toLocaleString('id-ID')}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   {product.product_note && (
                     <div className="bg-gray-50/50 rounded-3xl border border-gray-100 p-6">

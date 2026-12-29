@@ -31,6 +31,7 @@ import {
   Lock
 } from "lucide-react";
 import api from "@/lib/api";
+import ProductSearchDropdown from "@/components/ui/ProductSearchDropdown";
 
 // ─── Interfaces ──────────────────────────────────────────────────────────────
 interface Plan {
@@ -43,12 +44,14 @@ interface Plan {
   machineName: string;
   machineCode: string;
   operatorLead?: string;
+  supervisorName?: string;
   operatorName: string;
   targetQty: number;
   actualQty: number;
   startDate: string;
   endDate: string;
   shift: string;
+  shiftGroupCode?: string;
   shiftHours?: number;
   uphUsed?: number;
   status: string;
@@ -164,21 +167,42 @@ export default function PlanningProduksiPage() {
   const [startDate, setStartDate] = useState(new Date().toISOString().split("T")[0]);
   const [endDate, setEndDate] = useState(new Date().toISOString().split("T")[0]);
   const [shift, setShift] = useState("Shift 1");
+  const [shiftsList, setShiftsList] = useState<any[]>([]);
+  const [selectedShiftId, setSelectedShiftId] = useState<string>("");
+  const [selectedShiftHours, setSelectedShiftHours] = useState<number>(7);
+  const [shiftMode, setShiftMode] = useState<"single" | "triple">("single");
   const [operatorLead, setOperatorLead] = useState("");
+  const [supervisorName, setSupervisorName] = useState("");
   const [operatorName, setOperatorName] = useState("");
   const [note, setNote] = useState("");
+
+  // 3-Shift simultaneous MPP state
+  const [tripleShiftData, setTripleShiftData] = useState<{
+    [s: number]: { lead: string; spv: string; operators: string[] };
+  }>({
+    1: { lead: "", spv: "", operators: [""] },
+    2: { lead: "", spv: "", operators: [""] },
+    3: { lead: "", spv: "", operators: [""] },
+  });
+  const [activeTripleField, setActiveTripleField] = useState<string | null>(null);
+
+  // KPI detail modal state
+  const [kpiModal, setKpiModal] = useState<null | "total" | "completion" | "target" | "oee">(null);
 
   // Karyawan / User list for searchable dropdowns
   const [karyawanList, setKaryawanList] = useState<any[]>([]);
   const [leadSearchQuery, setLeadSearchQuery] = useState("");
-  const [opSearchQuery, setOpSearchQuery] = useState("");
   const [showLeadDropdown, setShowLeadDropdown] = useState(false);
-  const [showOpDropdown, setShowOpDropdown] = useState(false);
+  const [showSpvDropdown, setShowSpvDropdown] = useState(false);
+  const [operatorSlots, setOperatorSlots] = useState<string[]>([""]);
+  const [activeOpSlotIdx, setActiveOpSlotIdx] = useState<number | null>(null);
   // Edit modal karyawan dropdowns
   const [editLeadSearchQuery, setEditLeadSearchQuery] = useState("");
-  const [editOpSearchQuery, setEditOpSearchQuery] = useState("");
   const [showEditLeadDropdown, setShowEditLeadDropdown] = useState(false);
-  const [showEditOpDropdown, setShowEditOpDropdown] = useState(false);
+  const [editSupervisorName, setEditSupervisorName] = useState("");
+  const [showEditSpvDropdown, setShowEditSpvDropdown] = useState(false);
+  const [editOperatorSlots, setEditOperatorSlots] = useState<string[]>([""]);
+  const [activeEditOpSlotIdx, setActiveEditOpSlotIdx] = useState<number | null>(null);
   const [downtimeReason, setDowntimeReason] = useState("");
   const [editShiftHours, setEditShiftHours] = useState("7");
   const [editDowntimeReason, setEditDowntimeReason] = useState("");
@@ -237,20 +261,42 @@ export default function PlanningProduksiPage() {
         setOrderSheets(osDetailed);
       }
 
-      // 1b. Fetch Customer POs, Forecasts, and Products
+      // 1b. Fetch Customer POs, Forecasts, and Finished Goods Products ONLY (category_id = 39)
       const [poRes, fcRes, prodRes] = await Promise.all([
         api.express.get("/customer-po", { params: { limit: 999 } }).catch(() => null),
         api.express.get("/forecasts", { params: { limit: 999 } }).catch(() => null),
-        api.express.get("/products", { params: { limit: 999 } }).catch(() => null)
+        api.express.get("/products", { params: { limit: 999, category_id: 39, parent_only: true } }).catch(() => null)
       ]);
       if (poRes && poRes.data) setCustomerPOs(poRes.data.data || poRes.data || []);
       if (fcRes && fcRes.data) setForecasts(fcRes.data.data || fcRes.data || []);
-      if (prodRes && prodRes.data) setAllProducts(prodRes.data.data || prodRes.data || []);
+      if (prodRes && prodRes.data) {
+        const rawProds = prodRes.data.data || prodRes.data || [];
+        const fgOnly = rawProds.filter((p: any) =>
+          Number(p.category_id) === 39 ||
+          String(p.category_name || "").toLowerCase() === "finished goods" ||
+          String(p.product_type || "").toLowerCase() === "finished goods"
+        );
+        setAllProducts(fgOnly);
+      }
 
-      // 1c. Fetch Karyawan / Users for operator dropdown
-      const karyawanRes = await api.express.get("/manufacturing/karyawan").catch(() => null);
+      // 1c. Fetch Karyawan / Users for operator dropdown & Master Shifts
+      const [karyawanRes, shiftsRes] = await Promise.all([
+        api.express.get("/manufacturing/karyawan").catch(() => null),
+        api.express.get("/shifts").catch(() => null)
+      ]);
       if (karyawanRes && karyawanRes.data && karyawanRes.data.success) {
         setKaryawanList(karyawanRes.data.data || []);
+      }
+      if (shiftsRes && shiftsRes.data && shiftsRes.data.success && Array.isArray(shiftsRes.data.data)) {
+        const activeShifts = shiftsRes.data.data.filter((s: any) => Number(s.is_active) === 1);
+        setShiftsList(activeShifts);
+        if (activeShifts.length > 0 && !selectedShiftId) {
+          const first = activeShifts[0];
+          setSelectedShiftId(String(first.id));
+          setShift(first.name);
+          const isOverlap = first.default_work_hour_type === "8_overlaps" || String(first.name || "").toLowerCase().includes("overlap");
+          setSelectedShiftHours(isOverlap ? Number(first.non_effective_hours ?? 8) : Number(first.effective_hours ?? 7));
+        }
       }
 
       // 2. Fetch Molds
@@ -278,12 +324,14 @@ export default function PlanningProduksiPage() {
           machineName: p.machine_id ? `MC-${p.machine_id}` : "-",
           machineCode: p.machine_id || "-",
           operatorLead: p.operator_lead || "-",
+          supervisorName: p.supervisor_name || "-",
           operatorName: p.operator_name || "-",
           targetQty: Number(p.target_qty || 0),
           actualQty: Number(p.actual_qty || 0),
           startDate: p.start_date,
           endDate: p.end_date,
           shift: `Shift ${p.shift}`,
+          shiftGroupCode: p.shift_group_code || undefined,
           shiftHours: Number(p.shift_hours || 7),
           uphUsed: p.uph_used,
           status: p.status,
@@ -548,30 +596,128 @@ export default function PlanningProduksiPage() {
     }
   };
 
+  // Filter karyawan berdasarkan jabatan aktual (Leader / Supervisor / Operator)
+  const leaderList = karyawanList.filter(k => String(k.jabatan || "").toLowerCase() === "leader");
+  const spvList = karyawanList.filter(k => {
+    const j = String(k.jabatan || "").toLowerCase();
+    return j.includes("supervisor") || j === "spv";
+  });
+  const operatorList = karyawanList.filter(k => String(k.jabatan || "").toLowerCase() === "operator");
+
+  // Sinkronisasi jumlah slot operator dengan Standar Manpower (MP) mesin terpilih
+  const selectedMachineObj = machines.find(m => m.code === machineCode);
+  const requiredMpCount = Math.max(1, Number(selectedMachineObj?.standard_mp || 1));
+
+  const editMachineObj = machines.find(m => m.code === editMachineId);
+  const editRequiredMpCount = Math.max(1, Number(editMachineObj?.standard_mp || 1));
+
+  useEffect(() => {
+    setOperatorSlots(prev => {
+      if (prev.length === requiredMpCount) return prev;
+      if (prev.length < requiredMpCount) {
+        return [...prev, ...Array(requiredMpCount - prev.length).fill("")];
+      }
+      return prev.slice(0, requiredMpCount);
+    });
+    setTripleShiftData(prev => {
+      const next = { ...prev };
+      [1, 2, 3].forEach(s => {
+        const currOps = prev[s]?.operators || [""];
+        if (currOps.length !== requiredMpCount) {
+          next[s] = {
+            ...prev[s],
+            operators: currOps.length < requiredMpCount
+              ? [...currOps, ...Array(requiredMpCount - currOps.length).fill("")]
+              : currOps.slice(0, requiredMpCount)
+          };
+        }
+      });
+      return next;
+    });
+  }, [requiredMpCount]);
+
+  useEffect(() => {
+    setEditOperatorSlots(prev => {
+      if (prev.length === editRequiredMpCount) return prev;
+      if (prev.length < editRequiredMpCount) {
+        return [...prev, ...Array(editRequiredMpCount - prev.length).fill("")];
+      }
+      return prev.slice(0, editRequiredMpCount);
+    });
+  }, [editRequiredMpCount]);
+
   // ─── Save Planning Produksi (PrO) ──────────────────────────────────────────
   const handleCreatePlan = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedProductId || !machineCode || !operatorLead || !operatorName || !selectedMoldId) {
-      alert("Mohon lengkapi data Rencana Produksi (Produk, Mold, Mesin, Operator Lead, & Operator Pelaksana).");
+
+    if (!selectedProductId || !machineCode || !selectedMoldId) {
+      alert("Mohon lengkapi Produk FG, Mold, dan Mesin Produksi.");
       return;
     }
 
-    const payload = {
-      order_sheet_id: null,
-      product_id: Number(selectedProductId),
-      mold_id: Number(selectedMoldId),
-      machine_id: machineCode,
-      operator_lead: operatorLead.trim(),
-      operator_name: operatorName.trim(),
-      shift: shift === "Shift 1" ? 1 : shift === "Shift 2" ? 2 : 3,
-      shift_hours: 7, // Terkunci otomatis 7 jam per shift
-      uph_used: activeUph || null,
-      downtime_reason: downtimeReason || null,
-      target_qty: Number(targetQty),
-      start_date: startDate,
-      end_date: endDate,
-      note
-    };
+    let payload: any;
+
+    if (shiftMode === "triple") {
+      const shiftsPayload = [1, 2, 3].map(s => {
+        const row = tripleShiftData[s];
+        const ops = (row.operators || []).map(o => o.trim()).filter(Boolean).join(", ");
+        return {
+          shift: s,
+          operator_lead: row.lead.trim(),
+          supervisor_name: row.spv.trim() || null,
+          operator_name: ops,
+          target_qty: Number(targetQty)
+        };
+      });
+
+      const invalidShift = shiftsPayload.find(s => !s.operator_lead || !s.operator_name);
+      if (invalidShift) {
+        alert(`Mohon lengkapi Leader Shift ${invalidShift.shift} dan minimal 1 Operator Shift ${invalidShift.shift}.`);
+        return;
+      }
+
+      payload = {
+        order_sheet_id: null,
+        product_id: Number(selectedProductId),
+        mold_id: Number(selectedMoldId),
+        machine_id: machineCode,
+        shift_hours: Number(selectedShiftHours || 7),
+        uph_used: activeUph || null,
+        downtime_reason: downtimeReason || null,
+        target_qty: Number(targetQty),
+        start_date: startDate,
+        end_date: endDate,
+        note,
+        shifts_data: shiftsPayload
+      };
+    } else {
+      const cleanedOperators = operatorSlots.map(s => s.trim()).filter(Boolean);
+      const finalOperatorName = cleanedOperators.join(", ");
+
+      if (!operatorLead.trim() || !finalOperatorName) {
+        alert("Mohon lengkapi data Rencana Produksi (Operator Lead & minimal 1 Operator Pelaksana).");
+        return;
+      }
+
+      const shiftNum = shift.includes("3") ? 3 : shift.includes("2") ? 2 : 1;
+      payload = {
+        order_sheet_id: null,
+        product_id: Number(selectedProductId),
+        mold_id: Number(selectedMoldId),
+        machine_id: machineCode,
+        operator_lead: operatorLead.trim(),
+        supervisor_name: supervisorName.trim() || null,
+        operator_name: finalOperatorName,
+        shift: shiftNum,
+        shift_hours: Number(selectedShiftHours || 7),
+        uph_used: activeUph || null,
+        downtime_reason: downtimeReason || null,
+        target_qty: Number(targetQty),
+        start_date: startDate,
+        end_date: endDate,
+        note
+      };
+    }
 
     try {
       const res = await api.express.post("/manufacturing/planning-produksi", payload);
@@ -586,9 +732,18 @@ export default function PlanningProduksiPage() {
         setSelectedMoldId("");
         setMachineCode("");
         setOperatorLead("");
+        setSupervisorName("");
         setOperatorName("");
         setLeadSearchQuery("");
-        setOpSearchQuery("");
+        setOperatorSlots([""]);
+        setActiveOpSlotIdx(null);
+        setShiftMode("single");
+        setTripleShiftData({
+          1: { lead: "", spv: "", operators: [""] },
+          2: { lead: "", spv: "", operators: [""] },
+          3: { lead: "", spv: "", operators: [""] },
+        });
+        setActiveTripleField(null);
         setPoItems([]);
         setForecastItems([]);
         setTargetQty(700);
@@ -610,6 +765,12 @@ export default function PlanningProduksiPage() {
     e.preventDefault();
     if (!editingPlan) return;
 
+    const finalEditOperatorName = editOperatorSlots.map(s => s.trim()).filter(Boolean).join(", ");
+    if (!finalEditOperatorName) {
+      alert("Mohon isi minimal 1 Operator Pelaksana.");
+      return;
+    }
+
     if ((editIsEmergency || editStatus === "Pause") && !editDowntimeReason.trim()) {
       alert("Harap isi Alasan Kendala / Kejadian Darurat (misal: Kecelakaan Kerja, Mesin Rusak, Mold Repair).");
       return;
@@ -617,9 +778,10 @@ export default function PlanningProduksiPage() {
 
     const payload = {
       operator_lead: editOperatorLead.trim(),
-      operator_name: editOperatorName.trim(),
-      shift: editShift === "Shift 1" ? 1 : editShift === "Shift 2" ? 2 : 3,
-      shift_hours: 7,
+      supervisor_name: editSupervisorName.trim() || null,
+      operator_name: finalEditOperatorName,
+      shift: editShift.includes("3") ? 3 : editShift.includes("2") ? 2 : 1,
+      shift_hours: Number(editShiftHours || 7),
       downtime_reason: editDowntimeReason.trim() || null,
       emergency_reason: editDowntimeReason.trim() || null,
       downtime_category: (editIsEmergency || editStatus === "Pause") ? editDowntimeCategory : null,
@@ -684,10 +846,19 @@ export default function PlanningProduksiPage() {
   const openEditModal = (plan: Plan) => {
     setEditingPlan(plan);
     setEditOperatorLead(plan.operatorLead || "");
+    setEditSupervisorName(plan.supervisorName && plan.supervisorName !== "-" ? plan.supervisorName : "");
     setEditOperatorName(plan.operatorName || "");
     setEditLeadSearchQuery(plan.operatorLead || "");
-    setEditOpSearchQuery(plan.operatorName || "");
+    const planMachine = machines.find(m => m.code === plan.machineCode);
+    const mpCount = Math.max(1, Number(planMachine?.standard_mp || 1));
+    const parsedOps = (plan.operatorName && plan.operatorName !== "-")
+      ? plan.operatorName.split(",").map(s => s.trim()).filter(Boolean)
+      : [];
+    const initialSlots = Array.from({ length: Math.max(mpCount, parsedOps.length, 1) }, (_, idx) => parsedOps[idx] || "");
+    setEditOperatorSlots(initialSlots.slice(0, mpCount < parsedOps.length ? parsedOps.length : mpCount));
+    setActiveEditOpSlotIdx(null);
     setEditShift(plan.shift);
+    setEditShiftHours(String(Number(plan.shiftHours || 7)));
     setEditTargetQty(plan.targetQty);
     setEditMachineId(plan.machineCode);
     setEditMoldId(plan.moldId ? String(plan.moldId) : "");
@@ -794,6 +965,16 @@ export default function PlanningProduksiPage() {
     ? machines.filter(mac => compatiblePairings.some(cp => cp.machine_code === mac.code))
     : machines;
 
+  // Deduplicate products by id (/products may return multiple rows per supplier)
+  const uniqueProducts: any[] = Array.from(
+    allProducts.reduce((map: Map<number, any>, p: any) => {
+      if (p && p.id != null && !map.has(Number(p.id))) {
+        map.set(Number(p.id), p);
+      }
+      return map;
+    }, new Map<number, any>()).values()
+  );
+
   return (
     <div className="p-8 space-y-8 bg-[#f8fafc] min-h-screen animate-in fade-in duration-500">
       
@@ -859,7 +1040,18 @@ export default function PlanningProduksiPage() {
               setSelectedMoldId("");
               setMachineCode("");
               setOperatorLead("");
+              setSupervisorName("");
               setOperatorName("");
+              setLeadSearchQuery("");
+              setOperatorSlots([""]);
+              setActiveOpSlotIdx(null);
+              setShiftMode("single");
+              setTripleShiftData({
+                1: { lead: "", spv: "", operators: [""] },
+                2: { lead: "", spv: "", operators: [""] },
+                3: { lead: "", spv: "", operators: [""] },
+              });
+              setActiveTripleField(null);
               setPoItems([]);
               setForecastItems([]);
               setTargetQty(700);
@@ -876,65 +1068,93 @@ export default function PlanningProduksiPage() {
         </div>
       </div>
 
-      {/* Stats Widgets */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
-        <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-4">
-          <div className="flex justify-between items-center">
-            <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Total MPP Aktif</span>
-            <div className="p-2 bg-emerald-50 rounded-xl text-emerald-600"><Activity size={18} /></div>
-          </div>
-          <div>
-            <h3 className="text-3xl font-black text-gray-950">{plans.length}</h3>
-            <p className="text-xs text-gray-500 font-medium mt-1">
-              <span className="font-bold text-blue-600">{planRunning} Running</span> • <span className="font-bold text-amber-500">{planScheduled} Scheduled</span>
-            </p>
-          </div>
-        </div>
+      {/* Stats Widgets (Clickable Detail Breakdown) */}
+      {(() => {
+        const machinesWithOee = machines.filter(m => m.oee !== null && m.oee !== undefined);
+        const avgOee = machinesWithOee.length > 0
+          ? Number((machinesWithOee.reduce((sum, m) => sum + Number(m.oee || 0), 0) / machinesWithOee.length).toFixed(1))
+          : 0;
+        const completionPct = plans.length > 0 ? Math.round((planCompleted / plans.length) * 100) : 0;
 
-        <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-4">
-          <div className="flex justify-between items-center">
-            <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Completion Rate</span>
-            <div className="p-2 bg-blue-50 rounded-xl text-blue-600"><CheckCircle2 size={18} /></div>
-          </div>
-          <div>
-            <h3 className="text-3xl font-black text-gray-950">
-              {plans.length > 0 ? Math.round((planCompleted / plans.length) * 100) : 0}%
-            </h3>
-            <p className="text-xs text-gray-500 font-medium mt-1">
-              <span className="font-bold text-emerald-600">{planCompleted} Selesai</span> dari total {plans.length} rencana
-            </p>
-          </div>
-        </div>
+        return (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+            <button
+              type="button"
+              onClick={() => setKpiModal("total")}
+              className="text-left bg-white p-6 rounded-3xl border border-gray-100 hover:border-emerald-300 hover:shadow-md transition-all shadow-sm space-y-4 cursor-pointer group"
+            >
+              <div className="flex justify-between items-center">
+                <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest group-hover:text-emerald-600">Total MPP Aktif</span>
+                <div className="p-2 bg-emerald-50 rounded-xl text-emerald-600"><Activity size={18} /></div>
+              </div>
+              <div>
+                <h3 className="text-3xl font-black text-gray-950">{plans.length}</h3>
+                <p className="text-xs text-gray-500 font-medium mt-1">
+                  <span className="font-bold text-blue-600">{planRunning} Running</span> • <span className="font-bold text-amber-500">{planScheduled} Scheduled</span>
+                </p>
+                <p className="text-[10px] text-emerald-600 font-bold mt-2 opacity-80">Klik untuk rincian sumber data →</p>
+              </div>
+            </button>
 
-        <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-4">
-          <div className="flex justify-between items-center">
-            <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Target VS Realisasi</span>
-            <div className="p-2 bg-purple-50 rounded-xl text-purple-600"><BarChart3 size={18} /></div>
-          </div>
-          <div className="space-y-2">
-            <div className="flex justify-between items-baseline">
-              <h3 className="text-xl font-black text-gray-950">{totalActual.toLocaleString()}</h3>
-              <span className="text-xs text-gray-400 font-bold">/ {totalTarget.toLocaleString()} Pcs</span>
-            </div>
-            <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
-              <div className="bg-purple-600 h-full transition-all duration-500" style={{ width: `${progressPercent}%` }} />
-            </div>
-          </div>
-        </div>
+            <button
+              type="button"
+              onClick={() => setKpiModal("completion")}
+              className="text-left bg-white p-6 rounded-3xl border border-gray-100 hover:border-blue-300 hover:shadow-md transition-all shadow-sm space-y-4 cursor-pointer group"
+            >
+              <div className="flex justify-between items-center">
+                <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest group-hover:text-blue-600">Completion Rate</span>
+                <div className="p-2 bg-blue-50 rounded-xl text-blue-600"><CheckCircle2 size={18} /></div>
+              </div>
+              <div>
+                <h3 className="text-3xl font-black text-gray-950">{completionPct}%</h3>
+                <p className="text-xs text-gray-500 font-medium mt-1">
+                  <span className="font-bold text-emerald-600">{planCompleted} Selesai</span> dari total {plans.length} rencana
+                </p>
+                <p className="text-[10px] text-blue-600 font-bold mt-2 opacity-80">Klik untuk rincian perhitungan →</p>
+              </div>
+            </button>
 
-        <div className="bg-white p-6 rounded-3xl border border-gray-100 shadow-sm space-y-4">
-          <div className="flex justify-between items-center">
-            <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest">OEE Rata-rata</span>
-            <div className="p-2 bg-orange-50 rounded-xl text-orange-600"><Sliders size={18} /></div>
+            <button
+              type="button"
+              onClick={() => setKpiModal("target")}
+              className="text-left bg-white p-6 rounded-3xl border border-gray-100 hover:border-purple-300 hover:shadow-md transition-all shadow-sm space-y-4 cursor-pointer group"
+            >
+              <div className="flex justify-between items-center">
+                <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest group-hover:text-purple-600">Target VS Realisasi</span>
+                <div className="p-2 bg-purple-50 rounded-xl text-purple-600"><BarChart3 size={18} /></div>
+              </div>
+              <div className="space-y-2">
+                <div className="flex justify-between items-baseline">
+                  <h3 className="text-xl font-black text-gray-950">{totalActual.toLocaleString()}</h3>
+                  <span className="text-xs text-gray-400 font-bold">/ {totalTarget.toLocaleString()} Pcs</span>
+                </div>
+                <div className="w-full bg-gray-100 h-2 rounded-full overflow-hidden">
+                  <div className="bg-purple-600 h-full transition-all duration-500" style={{ width: `${Math.min(100, progressPercent)}%` }} />
+                </div>
+                <p className="text-[10px] text-purple-600 font-bold opacity-80">Klik untuk rincian per MPP →</p>
+              </div>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setKpiModal("oee")}
+              className="text-left bg-white p-6 rounded-3xl border border-gray-100 hover:border-orange-300 hover:shadow-md transition-all shadow-sm space-y-4 cursor-pointer group"
+            >
+              <div className="flex justify-between items-center">
+                <span className="text-[10px] font-black text-gray-400 uppercase tracking-widest group-hover:text-orange-600">OEE Rata-rata</span>
+                <div className="p-2 bg-orange-50 rounded-xl text-orange-600"><Sliders size={18} /></div>
+              </div>
+              <div>
+                <h3 className="text-3xl font-black text-gray-950">{machinesWithOee.length > 0 ? `${avgOee}%` : "-"}</h3>
+                <p className="text-xs text-gray-500 font-medium mt-1">
+                  Tersinkronisasi dari {machinesWithOee.length} mesin berdata produksi
+                </p>
+                <p className="text-[10px] text-orange-600 font-bold mt-2 opacity-80">Klik untuk rumus &amp; detail mesin →</p>
+              </div>
+            </button>
           </div>
-          <div>
-            <h3 className="text-3xl font-black text-gray-950">84.5%</h3>
-            <p className="text-xs text-gray-500 font-medium mt-1">
-              Rata-rata utilitas mesin injection hari ini
-            </p>
-          </div>
-        </div>
-      </div>
+        );
+      })()}
 
       {/* ─── VIEW 1: TIMELINE JADWAL ────────────────────────────────────────── */}
       {view === "timeline" && (
@@ -1157,7 +1377,7 @@ export default function PlanningProduksiPage() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-gray-100">
-                {allProducts.map((prod, idx) => {
+                {uniqueProducts.map((prod, idx) => {
                   const poQty = customerPOs.reduce((acc, po) => {
                     const details = po.details || po.items || [];
                     const item = details.find((d: any) => Number(d.product_id) === Number(prod.id));
@@ -1178,7 +1398,7 @@ export default function PlanningProduksiPage() {
                   const isShortage = scheduledMpp < netNeed;
 
                   return (
-                    <tr key={prod.id} className="hover:bg-slate-50/80 transition-colors">
+                    <tr key={`${prod.id}-${idx}`} className="hover:bg-slate-50/80 transition-colors">
                       <td className="px-6 py-4 text-gray-400 font-mono text-center">{idx + 1}</td>
                       <td className="px-6 py-4">
                         <p className="font-bold text-gray-900">{prod.product_name}</p>
@@ -1349,41 +1569,44 @@ export default function PlanningProduksiPage() {
                     <span className="text-[10px] text-emerald-600 font-bold animate-pulse">Memuat item...</span>
                   )}
                 </div>
-                <select
-                  value={selectedProductId}
-                  onChange={(e) => handleSelectProduct(e.target.value)}
-                  required
-                  className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all appearance-none h-12"
-                >
-                  <option value="">-- Pilih Barang Jadi (FG) --</option>
-                  {demandSource === "customer_po" ? (
-                    poItems.length === 0 ? (
-                      <option value="" disabled>-- Pilih PO Customer terlebih dahulu --</option>
+                {demandSource === "manual" ? (
+                  <ProductSearchDropdown
+                    products={uniqueProducts}
+                    value={selectedProductId}
+                    onChange={(prod) => handleSelectProduct(String(prod.id))}
+                    placeholder="Cari kode atau nama Barang Jadi (FG)..."
+                  />
+                ) : (
+                  <select
+                    value={selectedProductId}
+                    onChange={(e) => handleSelectProduct(e.target.value)}
+                    required
+                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all appearance-none h-12"
+                  >
+                    <option value="">-- Pilih Barang Jadi (FG) --</option>
+                    {demandSource === "customer_po" ? (
+                      poItems.length === 0 ? (
+                        <option value="" disabled>-- Pilih PO Customer terlebih dahulu --</option>
+                      ) : (
+                        poItems.map((item, idx) => (
+                          <option key={`${item.id ?? item.product_id}-${idx}`} value={item.product_id}>
+                            {item.product_name} ({item.product_code}) - PO: {item.po_qty} {item.product_unit}
+                          </option>
+                        ))
+                      )
                     ) : (
-                      poItems.map(item => (
-                        <option key={item.id} value={item.product_id}>
-                          {item.product_name} ({item.product_code}) - PO: {item.po_qty} {item.product_unit}
-                        </option>
-                      ))
-                    )
-                  ) : demandSource === "forecast" ? (
-                    forecastItems.length === 0 ? (
-                      <option value="" disabled>-- Pilih Sales Forecast terlebih dahulu --</option>
-                    ) : (
-                      forecastItems.map(item => (
-                        <option key={item.id} value={item.product_id}>
-                          {item.product_name} ({item.product_code}) - Forecast: {item.forecast_qty} {item.product_unit}
-                        </option>
-                      ))
-                    )
-                  ) : (
-                    allProducts.map(p => (
-                      <option key={p.id} value={p.id}>
-                        {p.product_name} ({p.product_code})
-                      </option>
-                    ))
-                  )}
-                </select>
+                      forecastItems.length === 0 ? (
+                        <option value="" disabled>-- Pilih Sales Forecast terlebih dahulu --</option>
+                      ) : (
+                        forecastItems.map((item, idx) => (
+                          <option key={`${item.id ?? item.product_id}-${idx}`} value={item.product_id}>
+                            {item.product_name} ({item.product_code}) - Forecast: {item.forecast_qty} {item.product_unit}
+                          </option>
+                        ))
+                      )
+                    )}
+                  </select>
+                )}
 
               </div>
             </div>
@@ -1536,104 +1759,341 @@ export default function PlanningProduksiPage() {
               </div>
             )}
 
-            {/* Operator Lead & Operator yang Bekerja (Searchable Dropdown dari Data Karyawan) */}
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {/* OPERATOR LEAD DROPDOWN SEARCH */}
-              <div className="space-y-2">
-                <label className="text-xs font-black text-gray-700 uppercase tracking-widest flex items-center gap-1.5">
-                  <User size={14} className="text-emerald-600" />
-                  Nama Operator Lead (Leader Shift)
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    placeholder="Cari nama leader / pengawas shift..."
-                    value={leadSearchQuery || operatorLead}
-                    onChange={(e) => {
-                      setLeadSearchQuery(e.target.value);
-                      setOperatorLead(e.target.value);
-                      setShowLeadDropdown(true);
-                    }}
-                    onFocus={() => setShowLeadDropdown(true)}
-                    onBlur={() => setTimeout(() => setShowLeadDropdown(false), 200)}
-                    required={!operatorLead}
-                    className="w-full px-4 py-3 bg-gray-50 border border-gray-200/80 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white focus:border-emerald-400 transition-all h-12"
-                  />
-                  {showLeadDropdown && (
-                    <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-48 overflow-y-auto">
-                      {karyawanList
-                        .filter(k => k.name.toLowerCase().includes((leadSearchQuery || operatorLead).toLowerCase()))
-                        .map(k => (
-                          <button
-                            key={k.id}
-                            type="button"
-                            onMouseDown={() => {
-                              setOperatorLead(k.name);
-                              setLeadSearchQuery(k.name);
-                              setShowLeadDropdown(false);
-                            }}
-                            className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-emerald-50 hover:text-emerald-700 transition-colors"
-                          >
-                            <span className="font-bold">{k.name}</span>
-                            {k.department_name && <span className="text-gray-400 ml-2">· {k.department_name}</span>}
-                          </button>
-                        ))}
-                      {karyawanList.filter(k => k.name.toLowerCase().includes((leadSearchQuery || operatorLead).toLowerCase())).length === 0 && (
-                        <div className="px-4 py-3 text-xs text-gray-400 font-medium">Tidak ada hasil. Ketik manual untuk input bebas.</div>
-                      )}
-                    </div>
-                  )}
-                </div>
+            {/* Mode Penjadwalan Shift (1 Shift vs 3 Shift Sekaligus) */}
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Mode Penjadwalan Shift</label>
+                <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${requiredMpCount > 1 ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-500"}`}>
+                  Standar Mesin: {requiredMpCount} MP
+                </span>
               </div>
-
-              {/* OPERATOR PELAKSANA DROPDOWN SEARCH */}
-              <div className="space-y-2">
-                <label className="text-xs font-black text-gray-700 uppercase tracking-widest flex items-center gap-1.5">
-                  <User size={14} className="text-blue-600" />
-                  Operator yang Bekerja (Pelaksana Mesin)
-                </label>
-                <div className="relative">
-                  <input
-                    type="text"
-                    placeholder="Cari nama operator pelaksana mesin..."
-                    value={opSearchQuery || operatorName}
-                    onChange={(e) => {
-                      setOpSearchQuery(e.target.value);
-                      setOperatorName(e.target.value);
-                      setShowOpDropdown(true);
-                    }}
-                    onFocus={() => setShowOpDropdown(true)}
-                    onBlur={() => setTimeout(() => setShowOpDropdown(false), 200)}
-                    required={!operatorName}
-                    className="w-full px-4 py-3 bg-gray-50 border border-gray-200/80 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white focus:border-blue-400 transition-all h-12"
-                  />
-                  {showOpDropdown && (
-                    <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-48 overflow-y-auto">
-                      {karyawanList
-                        .filter(k => k.name.toLowerCase().includes((opSearchQuery || operatorName).toLowerCase()))
-                        .map(k => (
-                          <button
-                            key={k.id}
-                            type="button"
-                            onMouseDown={() => {
-                              setOperatorName(k.name);
-                              setOpSearchQuery(k.name);
-                              setShowOpDropdown(false);
-                            }}
-                            className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-blue-50 hover:text-blue-700 transition-colors"
-                          >
-                            <span className="font-bold">{k.name}</span>
-                            {k.department_name && <span className="text-gray-400 ml-2">· {k.department_name}</span>}
-                          </button>
-                        ))}
-                      {karyawanList.filter(k => k.name.toLowerCase().includes((opSearchQuery || operatorName).toLowerCase())).length === 0 && (
-                        <div className="px-4 py-3 text-xs text-gray-400 font-medium">Tidak ada hasil. Ketik manual untuk input bebas.</div>
-                      )}
-                    </div>
-                  )}
-                </div>
+              <div className="grid grid-cols-2 gap-2 bg-gray-50 p-1.5 rounded-2xl border border-gray-200">
+                <button
+                  type="button"
+                  onClick={() => setShiftMode("single")}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all ${shiftMode === "single" ? "bg-white text-emerald-600 shadow-sm" : "text-gray-500 hover:text-gray-800"}`}
+                >
+                  1 Shift (Per Shift)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShiftMode("triple")}
+                  className={`py-2.5 px-3 rounded-xl text-xs font-black transition-all ${shiftMode === "triple" ? "bg-white text-indigo-600 shadow-sm" : "text-gray-500 hover:text-gray-800"}`}
+                >
+                  3 Shift (Shift 1, 2 &amp; 3)
+                </button>
               </div>
             </div>
+
+            {shiftMode === "single" ? (
+              /* MODE 1 SHIFT: Leader Shift, SPV Produksi Shift, Operator (Multi-MP) */
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* OPERATOR LEAD DROPDOWN SEARCH */}
+                <div className="space-y-2">
+                  <label className="text-xs font-black text-gray-700 uppercase tracking-widest flex items-center gap-1.5">
+                    <User size={14} className="text-emerald-600" />
+                    Nama Operator Lead (Leader Shift)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      placeholder="Cari nama leader shift..."
+                      value={leadSearchQuery || operatorLead}
+                      onChange={(e) => {
+                        setLeadSearchQuery(e.target.value);
+                        setOperatorLead(e.target.value);
+                        setShowLeadDropdown(true);
+                      }}
+                      onFocus={() => setShowLeadDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowLeadDropdown(false), 200)}
+                      required={!operatorLead}
+                      className="w-full px-4 py-3 bg-gray-50 border border-gray-200/80 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white focus:border-emerald-400 transition-all h-12"
+                    />
+                    {showLeadDropdown && (
+                      <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-48 overflow-y-auto">
+                        {leaderList
+                          .filter(k => k.name.toLowerCase().includes((leadSearchQuery || operatorLead).toLowerCase()))
+                          .map((k, kIdx) => (
+                            <button
+                              key={`${k.id}-${kIdx}`}
+                              type="button"
+                              onMouseDown={() => {
+                                setOperatorLead(k.name);
+                                setLeadSearchQuery(k.name);
+                                setShowLeadDropdown(false);
+                              }}
+                              className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-emerald-50 hover:text-emerald-700 transition-colors"
+                            >
+                              <span className="font-bold">{k.name}</span>
+                              {k.jabatan && <span className="text-emerald-600 ml-2">· {k.jabatan}</span>}
+                            </button>
+                          ))}
+                        {leaderList.filter(k => k.name.toLowerCase().includes((leadSearchQuery || operatorLead).toLowerCase())).length === 0 && (
+                          <div className="px-4 py-3 text-xs text-gray-400 font-medium">Tidak ada Leader yang cocok.</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* SPV PRODUKSI SHIFT */}
+                <div className="space-y-2">
+                  <label className="text-xs font-black text-gray-700 uppercase tracking-widest flex items-center gap-1.5">
+                    <User size={14} className="text-indigo-600" />
+                    SPV Produksi Shift
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      placeholder="Cari nama SPV produksi shift..."
+                      value={supervisorName}
+                      onChange={(e) => {
+                        setSupervisorName(e.target.value);
+                        setShowSpvDropdown(true);
+                      }}
+                      onFocus={() => setShowSpvDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowSpvDropdown(false), 200)}
+                      className="w-full px-4 py-3 bg-gray-50 border border-gray-200/80 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-indigo-500/20 focus:bg-white focus:border-indigo-400 transition-all h-12"
+                    />
+                    {showSpvDropdown && (
+                      <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-48 overflow-y-auto">
+                        {spvList
+                          .filter(k => k.name.toLowerCase().includes(supervisorName.toLowerCase()))
+                          .map((k, kIdx) => (
+                            <button
+                              key={`${k.id}-${kIdx}`}
+                              type="button"
+                              onMouseDown={() => {
+                                setSupervisorName(k.name);
+                                setShowSpvDropdown(false);
+                              }}
+                              className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-indigo-50 hover:text-indigo-700 transition-colors"
+                            >
+                              <span className="font-bold">{k.name}</span>
+                              {k.jabatan && <span className="text-indigo-600 ml-2">· {k.jabatan}</span>}
+                            </button>
+                          ))}
+                        {spvList.filter(k => k.name.toLowerCase().includes(supervisorName.toLowerCase())).length === 0 && (
+                          <div className="px-4 py-3 text-xs text-gray-400 font-medium">Tidak ada Supervisor yang cocok.</div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* OPERATOR PELAKSANA (MULTI-MP SESUAI STANDARD MP MESIN) */}
+                <div className="space-y-2 md:col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-black text-gray-700 uppercase tracking-widest flex items-center gap-1.5">
+                      <User size={14} className="text-blue-600" />
+                      Operator yang Bekerja (Pelaksana Mesin)
+                    </label>
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] font-black uppercase tracking-wider ${requiredMpCount > 1 ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-500"}`}>
+                      Standar: {requiredMpCount} MP
+                    </span>
+                  </div>
+                  <div className={`grid grid-cols-1 ${requiredMpCount > 1 ? "md:grid-cols-2" : ""} gap-3`}>
+                    {operatorSlots.map((slotVal, slotIdx) => (
+                      <div key={slotIdx} className="relative">
+                        {requiredMpCount > 1 && (
+                          <span className="block text-[10px] font-black text-blue-600 uppercase tracking-wider mb-1">
+                            Operator #{slotIdx + 1} {slotIdx === 0 ? "*" : "(Opsional)"}
+                          </span>
+                        )}
+                        <input
+                          type="text"
+                          placeholder={requiredMpCount > 1 ? `Cari nama operator #${slotIdx + 1}...` : "Cari nama operator pelaksana mesin..."}
+                          value={slotVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setOperatorSlots(prev => prev.map((s, i) => (i === slotIdx ? val : s)));
+                            setActiveOpSlotIdx(slotIdx);
+                          }}
+                          onFocus={() => setActiveOpSlotIdx(slotIdx)}
+                          onBlur={() => setTimeout(() => setActiveOpSlotIdx(curr => (curr === slotIdx ? null : curr)), 200)}
+                          required={slotIdx === 0 && !slotVal.trim()}
+                          className="w-full px-4 py-3 bg-gray-50 border border-gray-200/80 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white focus:border-blue-400 transition-all h-12"
+                        />
+                        {activeOpSlotIdx === slotIdx && (
+                          <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-48 overflow-y-auto">
+                            {operatorList
+                              .filter(k => k.name.toLowerCase().includes(slotVal.toLowerCase()))
+                              .map((k, kIdx) => (
+                                <button
+                                  key={`${k.id}-${kIdx}`}
+                                  type="button"
+                                  onMouseDown={() => {
+                                    setOperatorSlots(prev => prev.map((s, i) => (i === slotIdx ? k.name : s)));
+                                    setActiveOpSlotIdx(null);
+                                  }}
+                                  className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+                                >
+                                  <span className="font-bold">{k.name}</span>
+                                  {k.jabatan && <span className="text-blue-600 ml-2">· {k.jabatan}</span>}
+                                </button>
+                              ))}
+                            {operatorList.filter(k => k.name.toLowerCase().includes(slotVal.toLowerCase())).length === 0 && (
+                              <div className="px-4 py-3 text-xs text-gray-400 font-medium">Tidak ada Operator yang cocok.</div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              /* MODE 3 SHIFT: Leader, SPV, & Operator (Multi-MP) untuk Shift 1, 2, dan 3 */
+              <div className="space-y-4">
+                {[1, 2, 3].map((sNum) => {
+                  const sRow = tripleShiftData[sNum] || { lead: "", spv: "", operators: Array(requiredMpCount).fill("") };
+                  const sLabel = sNum === 1 ? "Shift 1 (07:00 - 15:00)" : sNum === 2 ? "Shift 2 (15:00 - 23:00)" : "Shift 3 (23:00 - 07:00)";
+                  const leadKey = `s${sNum}-lead`;
+                  const spvKey = `s${sNum}-spv`;
+                  return (
+                    <div key={sNum} className="p-4 rounded-2xl border border-indigo-100 bg-indigo-50/30 space-y-3">
+                      <div className="flex items-center justify-between border-b border-indigo-100 pb-2">
+                        <span className="text-xs font-black text-indigo-700 uppercase tracking-wider">{sLabel}</span>
+                        <span className="text-[10px] font-bold text-gray-500">Target: {targetQty.toLocaleString()} Pcs · {requiredMpCount} MP</span>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {/* Leader Shift X */}
+                        <div className="space-y-1 relative">
+                          <label className="text-[10px] font-black text-emerald-700 uppercase tracking-wider">Leader Shift {sNum} *</label>
+                          <input
+                            type="text"
+                            placeholder={`Cari Leader Shift ${sNum}...`}
+                            value={sRow.lead}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setTripleShiftData(prev => ({ ...prev, [sNum]: { ...prev[sNum], lead: val } }));
+                              setActiveTripleField(leadKey);
+                            }}
+                            onFocus={() => setActiveTripleField(leadKey)}
+                            onBlur={() => setTimeout(() => setActiveTripleField(curr => (curr === leadKey ? null : curr)), 200)}
+                            required={!sRow.lead.trim()}
+                            className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-emerald-500/20"
+                          />
+                          {activeTripleField === leadKey && (
+                            <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-xl shadow-xl mt-1 max-h-40 overflow-y-auto">
+                              {leaderList.filter(k => k.name.toLowerCase().includes(sRow.lead.toLowerCase())).map((k, kIdx) => (
+                                <button key={`${k.id}-${kIdx}`} type="button"
+                                  onMouseDown={() => {
+                                    setTripleShiftData(prev => ({ ...prev, [sNum]: { ...prev[sNum], lead: k.name } }));
+                                    setActiveTripleField(null);
+                                  }}
+                                  className="w-full text-left px-3 py-2 text-xs font-semibold text-gray-800 hover:bg-emerald-50"
+                                >
+                                  {k.name}{k.jabatan ? <span className="text-emerald-600 ml-1.5">· {k.jabatan}</span> : null}
+                                </button>
+                              ))}
+                              {leaderList.filter(k => k.name.toLowerCase().includes(sRow.lead.toLowerCase())).length === 0 && (
+                                <div className="px-3 py-2 text-xs text-gray-400">Tidak ada Leader yang cocok.</div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        {/* SPV Shift X */}
+                        <div className="space-y-1 relative">
+                          <label className="text-[10px] font-black text-indigo-700 uppercase tracking-wider">SPV Shift {sNum}</label>
+                          <input
+                            type="text"
+                            placeholder={`Cari SPV Shift ${sNum}...`}
+                            value={sRow.spv}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              setTripleShiftData(prev => ({ ...prev, [sNum]: { ...prev[sNum], spv: val } }));
+                              setActiveTripleField(spvKey);
+                            }}
+                            onFocus={() => setActiveTripleField(spvKey)}
+                            onBlur={() => setTimeout(() => setActiveTripleField(curr => (curr === spvKey ? null : curr)), 200)}
+                            className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-indigo-500/20"
+                          />
+                          {activeTripleField === spvKey && (
+                            <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-xl shadow-xl mt-1 max-h-40 overflow-y-auto">
+                              {spvList.filter(k => k.name.toLowerCase().includes(sRow.spv.toLowerCase())).map((k, kIdx) => (
+                                <button key={`${k.id}-${kIdx}`} type="button"
+                                  onMouseDown={() => {
+                                    setTripleShiftData(prev => ({ ...prev, [sNum]: { ...prev[sNum], spv: k.name } }));
+                                    setActiveTripleField(null);
+                                  }}
+                                  className="w-full text-left px-3 py-2 text-xs font-semibold text-gray-800 hover:bg-indigo-50"
+                                >
+                                  {k.name}{k.jabatan ? <span className="text-indigo-600 ml-1.5">· {k.jabatan}</span> : null}
+                                </button>
+                              ))}
+                              {spvList.filter(k => k.name.toLowerCase().includes(sRow.spv.toLowerCase())).length === 0 && (
+                                <div className="px-3 py-2 text-xs text-gray-400">Tidak ada Supervisor yang cocok.</div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Operators Shift X (multi-MP) */}
+                      <div className="space-y-1.5">
+                        <label className="text-[10px] font-black text-blue-700 uppercase tracking-wider">Operator Shift {sNum} ({requiredMpCount} MP)</label>
+                        <div className={`grid grid-cols-1 ${requiredMpCount > 1 ? "md:grid-cols-2" : ""} gap-2.5`}>
+                          {sRow.operators.map((opVal, opIdx) => {
+                            const opKey = `s${sNum}-op${opIdx}`;
+                            return (
+                              <div key={opIdx} className="relative">
+                                <input
+                                  type="text"
+                                  placeholder={`Operator Shift ${sNum}${requiredMpCount > 1 ? ` #${opIdx + 1}` : ""}...`}
+                                  value={opVal}
+                                  onChange={(e) => {
+                                    const val = e.target.value;
+                                    setTripleShiftData(prev => ({
+                                      ...prev,
+                                      [sNum]: {
+                                        ...prev[sNum],
+                                        operators: prev[sNum].operators.map((o, i) => (i === opIdx ? val : o))
+                                      }
+                                    }));
+                                    setActiveTripleField(opKey);
+                                  }}
+                                  onFocus={() => setActiveTripleField(opKey)}
+                                  onBlur={() => setTimeout(() => setActiveTripleField(curr => (curr === opKey ? null : curr)), 200)}
+                                  required={opIdx === 0 && !opVal.trim()}
+                                  className="w-full px-3 py-2.5 bg-white border border-gray-200 rounded-xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/20"
+                                />
+                                {activeTripleField === opKey && (
+                                  <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-xl shadow-xl mt-1 max-h-40 overflow-y-auto">
+                                    {operatorList.filter(k => k.name.toLowerCase().includes(opVal.toLowerCase())).map((k, kIdx) => (
+                                      <button key={`${k.id}-${kIdx}`} type="button"
+                                        onMouseDown={() => {
+                                          setTripleShiftData(prev => ({
+                                            ...prev,
+                                            [sNum]: {
+                                              ...prev[sNum],
+                                              operators: prev[sNum].operators.map((o, i) => (i === opIdx ? k.name : o))
+                                            }
+                                          }));
+                                          setActiveTripleField(null);
+                                        }}
+                                        className="w-full text-left px-3 py-2 text-xs font-semibold text-gray-800 hover:bg-blue-50"
+                                      >
+                                        {k.name}{k.jabatan ? <span className="text-blue-600 ml-1.5">· {k.jabatan}</span> : null}
+                                      </button>
+                                    ))}
+                                    {operatorList.filter(k => k.name.toLowerCase().includes(opVal.toLowerCase())).length === 0 && (
+                                      <div className="px-3 py-2 text-xs text-gray-400">Tidak ada Operator yang cocok.</div>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
 
             {/* Jadwal Start - End Date */}
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -1660,48 +2120,87 @@ export default function PlanningProduksiPage() {
               </div>
             </div>
 
-            {/* Shift, Jam Kerja (Terkunci 7 Jam), dan Target Qty Berdasarkan UPH */}
-            <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
+            {/* Shift (dari Master Data Daftar Shift), Pilihan Jam Kerja (7 Efektif / 8 Overlaps), dan Target Qty */}
+            <div className={`grid grid-cols-1 ${shiftMode === "single" ? "md:grid-cols-4" : "md:grid-cols-3"} gap-4`}>
+              {shiftMode === "single" && (
+                <div className="space-y-2">
+                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Shift Produksi</label>
+                  <select
+                    value={selectedShiftId || shift}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      const found = shiftsList.find((s) => String(s.id) === val);
+                      if (found) {
+                        setSelectedShiftId(String(found.id));
+                        setShift(found.name);
+                        const isOverlap = found.default_work_hour_type === "8_overlaps" || String(found.name || "").toLowerCase().includes("overlap");
+                        const hrs = isOverlap ? Number(found.non_effective_hours ?? 8) : Number(found.effective_hours ?? 7);
+                        setSelectedShiftHours(hrs);
+                        const uphVal = uphFound ? activeUph : 100;
+                        setTargetQty(Math.round(uphVal * hrs));
+                      } else {
+                        setShift(val);
+                        const uphVal = uphFound ? activeUph : 100;
+                        setTargetQty(Math.round(uphVal * selectedShiftHours));
+                      }
+                    }}
+                    required
+                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all appearance-none h-12"
+                  >
+                    {shiftsList.length > 0 ? (
+                      shiftsList.map((s) => (
+                        <option key={s.id} value={String(s.id)}>
+                          {s.name} ({String(s.start_time || "").slice(0, 5)} - {String(s.end_time || "").slice(0, 5)})
+                        </option>
+                      ))
+                    ) : (
+                      <>
+                        <option value="Shift 1">Shift 1 (07:00 - 15:00)</option>
+                        <option value="Shift 2">Shift 2 (15:00 - 23:00)</option>
+                        <option value="Shift 3">Shift 3 (23:00 - 07:00)</option>
+                      </>
+                    )}
+                  </select>
+                </div>
+              )}
+
               <div className="space-y-2">
-                <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Shift Produksi</label>
-                <select
-                  value={shift}
-                  onChange={(e) => {
-                    setShift(e.target.value);
-                    const uphVal = uphFound ? activeUph : 100;
-                    setTargetQty(uphVal * 7);
-                  }}
-                  required
-                  className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all appearance-none h-12"
-                >
-                  <option value="Shift 1">Shift 1 (07:00 - 15:00)</option>
-                  <option value="Shift 2">Shift 2 (15:00 - 23:00)</option>
-                  <option value="Shift 3">Shift 3 (23:00 - 07:00)</option>
-                </select>
+                <label className="text-xs font-black text-gray-400 uppercase tracking-widest">
+                  {shiftMode === "triple" ? "Jam Kerja / Shift" : "Jam Kerja Shift"}
+                </label>
+                {(() => {
+                  const activeShiftObj = shiftsList.find((s) => String(s.id) === String(selectedShiftId));
+                  const effHrs = Number(activeShiftObj?.effective_hours ?? 7);
+                  const nonEffHrs = Number(activeShiftObj?.non_effective_hours ?? 8);
+                  return (
+                    <select
+                      value={String(selectedShiftHours)}
+                      onChange={(e) => {
+                        const hrs = Number(e.target.value);
+                        setSelectedShiftHours(hrs);
+                        const uphVal = uphFound ? activeUph : 100;
+                        setTargetQty(Math.round(uphVal * hrs));
+                      }}
+                      className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all appearance-none h-12"
+                    >
+                      <option value={String(effHrs)}>{effHrs} Jam (Efektif)</option>
+                      <option value={String(nonEffHrs)}>{nonEffHrs} Jam (Overlaps)</option>
+                    </select>
+                  );
+                })()}
               </div>
 
               <div className="space-y-2">
                 <label className="text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-1">
-                  <Lock size={12} className="text-amber-500" /> Jam Kerja Shift
+                  <Lock size={12} className="text-amber-500" /> {shiftMode === "triple" ? "Target Qty / Shift (Pcs)" : "Target Qty (Pcs)"}
                 </label>
-                <input
-                  type="text"
-                  value="7 Jam (Efektif)"
-                  readOnly
-                  disabled
-                  className="w-full px-4 py-3 bg-gray-100 text-gray-600 font-extrabold border border-gray-200 rounded-2xl text-xs outline-none cursor-not-allowed h-12"
-                />
-              </div>
-
-              <div className="space-y-2">
-                <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Target Qty (Pcs)</label>
                 <input
                   type="number"
                   min={1}
                   value={targetQty}
-                  onChange={(e) => setTargetQty(Number(e.target.value))}
-                  required
-                  className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-black text-emerald-700 outline-none focus:ring-2 focus:ring-emerald-500/20 focus:bg-white transition-all h-12"
+                  readOnly
+                  disabled
+                  className="w-full px-4 py-3 bg-gray-100 text-emerald-700 border border-gray-200 rounded-2xl text-xs font-black outline-none cursor-not-allowed h-12"
                 />
               </div>
 
@@ -1716,6 +2215,31 @@ export default function PlanningProduksiPage() {
                 />
               </div>
             </div>
+
+            {shiftMode === "triple" && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 p-4 rounded-2xl bg-indigo-50/60 border border-indigo-200">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-indigo-700 uppercase tracking-widest">Total Jam (3 Shift)</label>
+                  <input
+                    type="text"
+                    readOnly
+                    disabled
+                    value={`${Number(selectedShiftHours || 7) * 3} Jam`}
+                    className="w-full px-4 py-3 bg-white text-indigo-800 font-black border border-indigo-200 rounded-2xl text-xs outline-none cursor-not-allowed h-12"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-emerald-700 uppercase tracking-widest">Total Target (3 Shift)</label>
+                  <input
+                    type="text"
+                    readOnly
+                    disabled
+                    value={`${(Number(targetQty || 0) * 3).toLocaleString("id-ID")} Pcs`}
+                    className="w-full px-4 py-3 bg-white text-emerald-700 font-black border border-emerald-200 rounded-2xl text-xs outline-none cursor-not-allowed h-12"
+                  />
+                </div>
+              </div>
+            )}
 
             <div className="space-y-2">
               <label className="text-xs font-black text-amber-600 uppercase tracking-widest">Catatan Kendala / Trouble Mesin (Opsional)</label>
@@ -1784,55 +2308,109 @@ export default function PlanningProduksiPage() {
                     />
                     {showEditLeadDropdown && (
                       <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-44 overflow-y-auto">
-                        {karyawanList
+                        {leaderList
                           .filter(k => k.name.toLowerCase().includes((editLeadSearchQuery || editOperatorLead).toLowerCase()))
-                          .map(k => (
-                            <button key={k.id} type="button"
+                          .map((k, kIdx) => (
+                            <button key={`${k.id}-${kIdx}`} type="button"
                               onMouseDown={() => { setEditOperatorLead(k.name); setEditLeadSearchQuery(k.name); setShowEditLeadDropdown(false); }}
                               className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-emerald-50 hover:text-emerald-700 transition-colors"
                             >
-                              <span className="font-bold">{k.name}</span>{k.department_name && <span className="text-gray-400 ml-2">· {k.department_name}</span>}
+                              <span className="font-bold">{k.name}</span>{k.jabatan && <span className="text-emerald-600 ml-2">· {k.jabatan}</span>}
                             </button>
                           ))}
-                        {karyawanList.filter(k => k.name.toLowerCase().includes((editLeadSearchQuery || editOperatorLead).toLowerCase())).length === 0 && (
-                          <div className="px-4 py-3 text-xs text-gray-400">Tidak ada hasil.</div>
+                        {leaderList.filter(k => k.name.toLowerCase().includes((editLeadSearchQuery || editOperatorLead).toLowerCase())).length === 0 && (
+                          <div className="px-4 py-3 text-xs text-gray-400">Tidak ada Leader yang cocok.</div>
                         )}
                       </div>
                     )}
                   </div>
                 </div>
 
-                {/* EDIT: Operator Pelaksana Dropdown Search */}
+                {/* EDIT: SPV Produksi Shift Dropdown Search */}
                 <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-700 uppercase tracking-widest">Operator Pelaksana</label>
+                  <label className="text-xs font-black text-gray-700 uppercase tracking-widest">SPV Produksi Shift</label>
                   <div className="relative">
                     <input
                       type="text"
-                      value={editOpSearchQuery || editOperatorName}
-                      onChange={(e) => { setEditOpSearchQuery(e.target.value); setEditOperatorName(e.target.value); setShowEditOpDropdown(true); }}
-                      onFocus={() => setShowEditOpDropdown(true)}
-                      onBlur={() => setTimeout(() => setShowEditOpDropdown(false), 200)}
-                      placeholder="Cari nama operator mesin..."
-                      required={!editOperatorName}
-                      className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white h-12"
+                      value={editSupervisorName}
+                      onChange={(e) => { setEditSupervisorName(e.target.value); setShowEditSpvDropdown(true); }}
+                      onFocus={() => setShowEditSpvDropdown(true)}
+                      onBlur={() => setTimeout(() => setShowEditSpvDropdown(false), 200)}
+                      placeholder="Cari nama SPV shift..."
+                      className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-indigo-500/20 focus:bg-white h-12"
                     />
-                    {showEditOpDropdown && (
+                    {showEditSpvDropdown && (
                       <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-44 overflow-y-auto">
-                        {karyawanList
-                          .filter(k => k.name.toLowerCase().includes((editOpSearchQuery || editOperatorName).toLowerCase()))
-                          .map(k => (
-                            <button key={k.id} type="button"
-                              onMouseDown={() => { setEditOperatorName(k.name); setEditOpSearchQuery(k.name); setShowEditOpDropdown(false); }}
-                              className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+                        {spvList
+                          .filter(k => k.name.toLowerCase().includes(editSupervisorName.toLowerCase()))
+                          .map((k, kIdx) => (
+                            <button key={`${k.id}-${kIdx}`} type="button"
+                              onMouseDown={() => { setEditSupervisorName(k.name); setShowEditSpvDropdown(false); }}
+                              className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-indigo-50 hover:text-indigo-700 transition-colors"
                             >
-                              <span className="font-bold">{k.name}</span>{k.department_name && <span className="text-gray-400 ml-2">· {k.department_name}</span>}
+                              <span className="font-bold">{k.name}</span>{k.jabatan && <span className="text-indigo-600 ml-2">· {k.jabatan}</span>}
                             </button>
                           ))}
-                        {karyawanList.filter(k => k.name.toLowerCase().includes((editOpSearchQuery || editOperatorName).toLowerCase())).length === 0 && (
-                          <div className="px-4 py-3 text-xs text-gray-400">Tidak ada hasil.</div>
+                        {spvList.filter(k => k.name.toLowerCase().includes(editSupervisorName.toLowerCase())).length === 0 && (
+                          <div className="px-4 py-3 text-xs text-gray-400">Tidak ada Supervisor yang cocok.</div>
                         )}
                       </div>
                     )}
+                  </div>
+                </div>
+
+                {/* EDIT: Operator Pelaksana (Multi-MP sesuai Standar MP Mesin) */}
+                <div className="space-y-2 col-span-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-black text-gray-700 uppercase tracking-widest">Operator Pelaksana</label>
+                    <span className={`px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider ${editRequiredMpCount > 1 ? "bg-blue-100 text-blue-700" : "bg-gray-100 text-gray-500"}`}>
+                      Standar: {editRequiredMpCount} MP
+                    </span>
+                  </div>
+                  <div className={`grid grid-cols-1 ${editRequiredMpCount > 1 ? "sm:grid-cols-2" : ""} gap-2.5`}>
+                    {editOperatorSlots.map((slotVal, slotIdx) => (
+                      <div key={slotIdx} className="relative">
+                        {editRequiredMpCount > 1 && (
+                          <span className="block text-[9px] font-black text-blue-600 uppercase tracking-wider mb-1">
+                            Operator #{slotIdx + 1} {slotIdx === 0 ? "*" : "(Opsional)"}
+                          </span>
+                        )}
+                        <input
+                          type="text"
+                          value={slotVal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setEditOperatorSlots(prev => prev.map((s, i) => (i === slotIdx ? val : s)));
+                            setActiveEditOpSlotIdx(slotIdx);
+                          }}
+                          onFocus={() => setActiveEditOpSlotIdx(slotIdx)}
+                          onBlur={() => setTimeout(() => setActiveEditOpSlotIdx(curr => (curr === slotIdx ? null : curr)), 200)}
+                          placeholder={editRequiredMpCount > 1 ? `Cari operator #${slotIdx + 1}...` : "Cari nama operator mesin..."}
+                          required={slotIdx === 0 && !slotVal.trim()}
+                          className="w-full px-4 py-3 bg-gray-50 border border-gray-200 rounded-2xl text-xs font-semibold outline-none focus:ring-2 focus:ring-blue-500/20 focus:bg-white h-12"
+                        />
+                        {activeEditOpSlotIdx === slotIdx && (
+                          <div className="absolute z-50 w-full bg-white border border-gray-200 rounded-2xl shadow-xl mt-1 max-h-44 overflow-y-auto">
+                            {operatorList
+                              .filter(k => k.name.toLowerCase().includes(slotVal.toLowerCase()))
+                              .map((k, kIdx) => (
+                                <button key={`${k.id}-${kIdx}`} type="button"
+                                  onMouseDown={() => {
+                                    setEditOperatorSlots(prev => prev.map((s, i) => (i === slotIdx ? k.name : s)));
+                                    setActiveEditOpSlotIdx(null);
+                                  }}
+                                  className="w-full text-left px-4 py-2.5 text-xs font-semibold text-gray-800 hover:bg-blue-50 hover:text-blue-700 transition-colors"
+                                >
+                                  <span className="font-bold">{k.name}</span>{k.jabatan && <span className="text-blue-600 ml-2">· {k.jabatan}</span>}
+                                </button>
+                              ))}
+                            {operatorList.filter(k => k.name.toLowerCase().includes(slotVal.toLowerCase())).length === 0 && (
+                              <div className="px-4 py-3 text-xs text-gray-400">Tidak ada Operator yang cocok.</div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ))}
                   </div>
                 </div>
               </div>
@@ -1845,23 +2423,32 @@ export default function PlanningProduksiPage() {
                     onChange={(e) => setEditShift(e.target.value)}
                     className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none h-12"
                   >
-                    <option value="Shift 1">Shift 1 (07:00 - 15:00)</option>
-                    <option value="Shift 2">Shift 2 (15:00 - 23:00)</option>
-                    <option value="Shift 3">Shift 3 (23:00 - 07:00)</option>
+                    {shiftsList.length > 0 ? (
+                      shiftsList.map((s) => (
+                        <option key={s.id} value={s.name}>
+                          {s.name} ({String(s.start_time || "").slice(0, 5)} - {String(s.end_time || "").slice(0, 5)})
+                        </option>
+                      ))
+                    ) : (
+                      <>
+                        <option value="Shift 1">Shift 1 (07:00 - 15:00)</option>
+                        <option value="Shift 2">Shift 2 (15:00 - 23:00)</option>
+                        <option value="Shift 3">Shift 3 (23:00 - 07:00)</option>
+                      </>
+                    )}
                   </select>
                 </div>
 
                 <div className="space-y-2">
-                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest flex items-center gap-1">
-                    <Lock size={12} className="text-amber-500" /> Jam Kerja (Terkunci)
-                  </label>
-                  <input
-                    type="text"
-                    value="7 Jam (Efektif)"
-                    readOnly
-                    disabled
-                    className="w-full px-4 py-3 bg-gray-100 text-gray-600 font-extrabold border border-gray-200 rounded-2xl text-xs outline-none cursor-not-allowed h-12"
-                  />
+                  <label className="text-xs font-black text-gray-400 uppercase tracking-widest">Jam Kerja Shift</label>
+                  <select
+                    value={editShiftHours}
+                    onChange={(e) => setEditShiftHours(e.target.value)}
+                    className="w-full px-4 py-3 bg-gray-50 border-none rounded-2xl text-xs font-bold outline-none h-12"
+                  >
+                    <option value="7">7 Jam (Efektif)</option>
+                    <option value="8">8 Jam (Overlaps)</option>
+                  </select>
                 </div>
               </div>
 
@@ -2053,6 +2640,10 @@ export default function PlanningProduksiPage() {
                 <span className="text-emerald-700 font-bold">{selectedPlan.operatorLead || "-"}</span>
               </div>
               <div className="flex justify-between">
+                <span className="text-gray-400">SPV Produksi:</span>
+                <span className="text-indigo-700 font-bold">{selectedPlan.supervisorName || "-"}</span>
+              </div>
+              <div className="flex justify-between">
                 <span className="text-gray-400">Operator Pelaksana:</span>
                 <span className="text-blue-700 font-bold">{selectedPlan.operatorName || "-"}</span>
               </div>
@@ -2124,6 +2715,154 @@ export default function PlanningProduksiPage() {
                 Hapus Rencana (Delete)
               </button>
             </div>
+          </div>
+        </div>
+      )}
+
+      {/* KPI DETAIL MODAL (Clickable 4 Stat Containers) */}
+      {kpiModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm flex items-center justify-center p-4 overflow-y-auto">
+          <div className="bg-white rounded-[2.5rem] w-full max-w-4xl border border-gray-100 shadow-2xl p-8 space-y-6 max-h-[88vh] overflow-y-auto animate-in zoom-in-95 duration-200">
+            <div className="flex justify-between items-start border-b border-gray-100 pb-4">
+              <div>
+                <span className="px-2.5 py-1 bg-emerald-50 text-emerald-700 text-[9px] font-black rounded-full uppercase tracking-wider">
+                  Rincian Sumber &amp; Perhitungan KPI
+                </span>
+                <h3 className="text-2xl font-black text-gray-900 mt-2">
+                  {kpiModal === "total" && "Detail Total MPP Aktif"}
+                  {kpiModal === "completion" && "Detail Completion Rate"}
+                  {kpiModal === "target" && "Detail Target vs Realisasi"}
+                  {kpiModal === "oee" && "Detail OEE Rata-rata (Tersinkronisasi Daftar Mesin)"}
+                </h3>
+                <p className="text-xs text-gray-500 font-semibold mt-1">
+                  {kpiModal === "total" && "Sumber: tabel planning_produksi (GET /api/manufacturing/planning-produksi)."}
+                  {kpiModal === "completion" && "Rumus: (Jumlah MPP berstatus Selesai ÷ Total MPP) × 100%."}
+                  {kpiModal === "target" && "Rumus: SUM(actual_qty) ÷ SUM(target_qty) dari seluruh baris planning_produksi."}
+                  {kpiModal === "oee" && "Rumus: Availability × Performance × Quality (sumber: planning_produksi + production_outputs + machines.status)."}
+                </p>
+              </div>
+              <button
+                onClick={() => setKpiModal(null)}
+                className="px-3 py-1.5 bg-gray-100 hover:bg-gray-200 text-gray-600 rounded-xl text-xs font-black uppercase"
+              >
+                Tutup [X]
+              </button>
+            </div>
+
+            {kpiModal === "oee" ? (
+              <div className="space-y-4">
+                <div className="grid grid-cols-3 gap-3 text-xs">
+                  <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-100">
+                    <span className="text-[10px] font-black text-gray-400 uppercase">Availability</span>
+                    <p className="font-bold text-gray-700 mt-1">100% jika mesin tidak Maintenance, 0% jika Maintenance.</p>
+                  </div>
+                  <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-100">
+                    <span className="text-[10px] font-black text-gray-400 uppercase">Performance</span>
+                    <p className="font-bold text-gray-700 mt-1">MIN(100%, actual_qty ÷ target_qty × 100%).</p>
+                  </div>
+                  <div className="bg-slate-50 p-3.5 rounded-2xl border border-slate-100">
+                    <span className="text-[10px] font-black text-gray-400 uppercase">Quality</span>
+                    <p className="font-bold text-gray-700 mt-1">qty_ok ÷ (qty_ok + qty_ng) × 100% dari production_outputs.</p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto border border-gray-100 rounded-2xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-gray-50 text-[10px] font-black text-gray-400 uppercase tracking-wider border-b border-gray-100">
+                      <tr>
+                        <th className="px-4 py-3">Mesin</th>
+                        <th className="px-4 py-3 text-center">Status</th>
+                        <th className="px-4 py-3 text-right">Target Qty</th>
+                        <th className="px-4 py-3 text-right">Actual Qty</th>
+                        <th className="px-4 py-3 text-right">OK / NG</th>
+                        <th className="px-4 py-3 text-right">Avail</th>
+                        <th className="px-4 py-3 text-right">Perf</th>
+                        <th className="px-4 py-3 text-right">Qual</th>
+                        <th className="px-4 py-3 text-right">OEE</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-50">
+                      {machines.filter(m => m.oee !== null && m.oee !== undefined).length === 0 ? (
+                        <tr><td colSpan={9} className="px-4 py-8 text-center text-gray-400 font-bold">Belum ada mesin dengan data MPP &amp; Realisasi.</td></tr>
+                      ) : machines.filter(m => m.oee !== null && m.oee !== undefined).map(m => (
+                        <tr key={m.code} className="hover:bg-slate-50/70">
+                          <td className="px-4 py-3 font-bold text-gray-900">{m.code} · {m.name}</td>
+                          <td className="px-4 py-3 text-center text-[10px] font-black uppercase">{m.status}</td>
+                          <td className="px-4 py-3 text-right tabular-nums">{Number(m.oee_target_qty || 0).toLocaleString()}</td>
+                          <td className="px-4 py-3 text-right tabular-nums">{Number(m.oee_actual_qty || 0).toLocaleString()}</td>
+                          <td className="px-4 py-3 text-right tabular-nums">{Number(m.oee_qty_ok || 0).toLocaleString()} / <span className="text-rose-600">{Number(m.oee_qty_ng || 0).toLocaleString()}</span></td>
+                          <td className="px-4 py-3 text-right tabular-nums">{m.oee_availability ?? 0}%</td>
+                          <td className="px-4 py-3 text-right tabular-nums">{m.oee_performance ?? 0}%</td>
+                          <td className="px-4 py-3 text-right tabular-nums">{m.oee_quality ?? 0}%</td>
+                          <td className="px-4 py-3 text-right font-black text-orange-600 tabular-nums">{m.oee}%</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4">
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                  <div className="bg-slate-50 p-3 rounded-2xl">
+                    <span className="text-[10px] font-black text-gray-400 uppercase">Total MPP</span>
+                    <p className="text-xl font-black text-gray-900">{plans.length}</p>
+                  </div>
+                  <div className="bg-blue-50 p-3 rounded-2xl">
+                    <span className="text-[10px] font-black text-blue-600 uppercase">Running / Berjalan</span>
+                    <p className="text-xl font-black text-blue-700">{planRunning}</p>
+                  </div>
+                  <div className="bg-amber-50 p-3 rounded-2xl">
+                    <span className="text-[10px] font-black text-amber-600 uppercase">Scheduled</span>
+                    <p className="text-xl font-black text-amber-700">{planScheduled}</p>
+                  </div>
+                  <div className="bg-emerald-50 p-3 rounded-2xl">
+                    <span className="text-[10px] font-black text-emerald-600 uppercase">Selesai</span>
+                    <p className="text-xl font-black text-emerald-700">{planCompleted}</p>
+                  </div>
+                </div>
+
+                <div className="overflow-x-auto border border-gray-100 rounded-2xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-gray-50 text-[10px] font-black text-gray-400 uppercase tracking-wider border-b border-gray-100">
+                      <tr>
+                        <th className="px-4 py-3">No. MPP</th>
+                        <th className="px-4 py-3">Produk</th>
+                        <th className="px-4 py-3">Mesin / Shift</th>
+                        <th className="px-4 py-3">Leader / SPV</th>
+                        <th className="px-4 py-3 text-right">Target</th>
+                        <th className="px-4 py-3 text-right">Actual</th>
+                        <th className="px-4 py-3 text-right">%</th>
+                        <th className="px-4 py-3 text-center">Status</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-50">
+                      {plans.map(p => {
+                        const pct = p.targetQty > 0 ? Math.round((p.actualQty / p.targetQty) * 100) : 0;
+                        return (
+                          <tr key={p.id} className="hover:bg-slate-50/70">
+                            <td className="px-4 py-3 font-black text-emerald-700">{p.proCode}</td>
+                            <td className="px-4 py-3">
+                              <p className="font-bold text-gray-800">{p.productName}</p>
+                              <p className="text-[10px] text-gray-400 font-mono">{p.productCode}</p>
+                            </td>
+                            <td className="px-4 py-3 font-semibold text-gray-700">{p.machineCode} · {p.shift}</td>
+                            <td className="px-4 py-3 text-[11px]">
+                              <p className="font-bold text-gray-700">Lead: {p.operatorLead || "-"}</p>
+                              <p className="text-indigo-600 font-semibold">SPV: {p.supervisorName || "-"}</p>
+                            </td>
+                            <td className="px-4 py-3 text-right font-bold tabular-nums">{p.targetQty.toLocaleString()}</td>
+                            <td className="px-4 py-3 text-right font-bold text-purple-700 tabular-nums">{p.actualQty.toLocaleString()}</td>
+                            <td className="px-4 py-3 text-right font-black tabular-nums">{pct}%</td>
+                            <td className="px-4 py-3 text-center text-[10px] font-black uppercase">{p.status}</td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}

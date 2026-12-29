@@ -176,14 +176,18 @@ export default function CustomerPOPage() {
     try {
       const [custRes, prodRes, salesRes, curRes] = await Promise.all([
         api.express.get("/customers-list"),
-        api.express.get("/products", { limit: 9999 }),
+        api.express.get("/products", { limit: 9999, category_id: 39, parent_only: "true" }),
         api.express.get("/salesman", { limit: 9999 }),
         api.express.get("/currencies")
       ]);
       const custList = custRes.data.data || [];
       setCustomers(custList.map((c: any) => ({ value: c.id, label: c.customer_name })));
       setCustomerMap(Object.fromEntries(custList.map((c: any) => [String(c.id), { name: c.customer_name, address: c.address, top_days: c.top_days != null ? Number(c.top_days) : 30 }])));
-      setProducts(prodRes.data.data || []);
+      const rawFg = (prodRes.data.data || []).filter((p: any) =>
+        Number(p.category_id) === 39 ||
+        String(p.category_name || p.category?.category_name || "").toLowerCase() === "finished goods"
+      );
+      setProducts(rawFg);
       setSalesmen((salesRes.data.data || []).map((s: any) => ({ value: s.id, label: s.code ? `${s.code} - ${s.name}` : s.name })));
       const curList = curRes.data.data || curRes.data || [];
       setCurrencies(curList.map((c: any) => ({ value: c.id, label: `${c.code} - ${c.currency_name}` })));

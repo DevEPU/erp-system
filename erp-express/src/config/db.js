@@ -48,10 +48,14 @@ const originalExecute = pool.execute.bind(pool);
 const originalQuery = pool.query.bind(pool);
 const originalGetConnection = pool.getConnection.bind(pool);
 
+const isDbDebug = process.env.DB_DEBUG === 'true';
+
 pool.execute = async (sql, params) => {
   const sanitized = sanitizeParams(params);
-  console.log(`[DB DEBUG] Executing SQL: ${sql.substring(0, 100)}...`);
-  console.log(`[DB DEBUG] Param count: ${sanitized ? sanitized.length : 0}`);
+  if (isDbDebug) {
+    console.log(`[DB DEBUG] Executing SQL: ${sql.substring(0, 100)}...`);
+    console.log(`[DB DEBUG] Param count: ${sanitized ? sanitized.length : 0}`);
+  }
   const res = await originalExecute(sql, sanitized);
   requestContext.inspectAndRecordSql(sql, sanitized, res[0]);
   return res;
@@ -72,8 +76,10 @@ pool.getConnection = async () => {
   
   connection.execute = async (sql, params) => {
     const sanitized = sanitizeParams(params);
-    console.log(`[DB DEBUG CONN] Executing SQL: ${sql.substring(0, 100)}...`);
-    console.log(`[DB DEBUG CONN] Param count: ${sanitized ? sanitized.length : 0}`);
+    if (isDbDebug) {
+      console.log(`[DB DEBUG CONN] Executing SQL: ${sql.substring(0, 100)}...`);
+      console.log(`[DB DEBUG CONN] Param count: ${sanitized ? sanitized.length : 0}`);
+    }
     const res = await connExecute(sql, sanitized);
     requestContext.inspectAndRecordSql(sql, sanitized, res[0]);
     return res;

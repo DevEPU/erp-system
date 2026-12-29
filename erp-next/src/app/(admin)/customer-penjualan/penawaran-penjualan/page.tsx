@@ -145,13 +145,17 @@ export default function ForecastPage() {
     try {
       const [custRes, prodRes, salesRes, whRes, curRes] = await Promise.all([
         api.express.get("/customers-list"),
-        api.express.get("/products", { limit: 9999 }),
+        api.express.get("/products", { limit: 9999, category_id: 39, parent_only: "true" }),
         api.express.get("/salesman", { limit: 9999 }),
         api.express.get("/warehouses", { limit: 9999 }),
         api.express.get("/currencies")
       ]);
       setCustomers((custRes.data.data || []).map((c: any) => ({ value: c.id, label: c.customer_name })));
-      setProducts(prodRes.data.data || []);
+      const rawFg = (prodRes.data.data || []).filter((p: any) =>
+        Number(p.category_id) === 39 ||
+        String(p.category_name || p.category?.category_name || "").toLowerCase() === "finished goods"
+      );
+      setProducts(rawFg);
       setSalesmen((salesRes.data.data || []).map((s: any) => ({ value: s.id, label: s.code ? `${s.code} - ${s.name}` : s.name })));
       setWarehouses((whRes.data.data || []).map((w: any) => ({ value: w.id, label: `${w.code} - ${w.name}` })));
       const curList = curRes.data.data || [];

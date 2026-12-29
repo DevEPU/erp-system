@@ -147,42 +147,110 @@ exports.getRekapNG = async (req, res) => {
         const startDate = fmtDate(y, m, 1);
         const endDate = fmtDate(y, m, days);
 
-        const [rows] = await db.query(`
+        // 1. Production outputs NG (WIP -> QC Gate)
+        const [prodRows] = await db.query(`
             SELECT 
                 p.product_name as part_name,
                 p.product_code as part_code,
-                pro.product_id,
+                COALESCE(pro.product_id, po.wip_product_id) as product_id,
                 DAY(po.created_at) as day_num,
-                SUM(po.qty_ng) as total_ng
+                SUM(po.qty_ng) as total_ng,
+                'Produksi WIP' as ng_source
             FROM production_outputs po
             JOIN planning_produksi pro ON po.pro_id = pro.id
-            JOIN products p ON pro.product_id = p.id
+            JOIN products p ON COALESCE(pro.product_id, po.wip_product_id) = p.id
             WHERE po.created_at >= ? AND po.created_at < DATE_ADD(?, INTERVAL 1 DAY)
               AND po.qty_ng > 0
-            GROUP BY pro.product_id, p.product_name, p.product_code, DAY(po.created_at)
-            ORDER BY p.product_name, DAY(po.created_at)
+            GROUP BY COALESCE(pro.product_id, po.wip_product_id), p.product_name, p.product_code, DAY(po.created_at)
+        `, [startDate, endDate]);
+
+        // 2. Non-Production NG Disposals (QC Gate SFG->FG, Customer Claim FG, Vendor Claim, Warehouse NG)
+        // Exclude rows linked directly to production_outputs via ng_disposal_id to prevent double counting
+        const [dispRows] = await db.query(`
+            SELECT
+                p.product_name as part_name,
+                p.product_code as part_code,
+                nd.product_id,
+                DAY(nd.created_at) as day_num,
+                SUM(nd.qty) as total_ng,
+                nd.source_type as ng_source
+            FROM ng_disposals nd
+            JOIN products p ON nd.product_id = p.id
+            WHERE nd.created_at >= ? AND nd.created_at < DATE_ADD(?, INTERVAL 1 DAY)
+              AND nd.qty > 0
+              AND NOT EXISTS (SELECT 1 FROM production_outputs po WHERE po.ng_disposal_id = nd.id)
+            GROUP BY nd.product_id, p.product_name, p.product_code, DAY(nd.created_at), nd.source_type
+        `, [startDate, endDate]);
+
+        // 3. Disposal & Crusher resolution telemetry for the period
+        const [[dispSummary]] = await db.query(`
+            SELECT
+                COALESCE(SUM(qty), 0) AS total_disposal_qty,
+                COALESCE(SUM(ng_total_value), 0) AS total_ng_value,
+                SUM(CASE WHEN status = 'Pending' THEN 1 ELSE 0 END) AS pending_count,
+                SUM(CASE WHEN status = 'In_Progress' THEN 1 ELSE 0 END) AS in_progress_count,
+                SUM(CASE WHEN status = 'Completed' THEN 1 ELSE 0 END) AS completed_count
+            FROM ng_disposals
+            WHERE created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)
+        `, [startDate, endDate]);
+
+        const [[crusherSummary]] = await db.query(`
+            SELECT
+                COUNT(*) AS crusher_batches,
+                COALESCE(SUM(qty_ng_component), 0) AS total_crushed_pcs,
+                COALESCE(SUM(qty_regrind_resin), 0) AS total_regrind_kg,
+                COALESCE(SUM(regrind_total_value), 0) AS total_regrind_value,
+                COALESCE(SUM(yield_loss_value), 0) AS total_yield_loss_value
+            FROM crusher_logs
+            WHERE created_at >= ? AND created_at < DATE_ADD(?, INTERVAL 1 DAY)
         `, [startDate, endDate]);
 
         const partMap = {};
-        rows.forEach(r => {
+        [...prodRows, ...dispRows].forEach(r => {
             const key = r.product_id || r.part_name;
             if (!partMap[key]) {
-                partMap[key] = { part_name: r.part_name, part_code: r.part_code, product_id: r.product_id, days: {} };
+                partMap[key] = { part_name: r.part_name, part_code: r.part_code, product_id: r.product_id, sources: new Set(), days: {} };
             }
-            partMap[key].days[r.day_num] = Number(r.total_ng);
+            if (r.ng_source) partMap[key].sources.add(r.ng_source);
+            partMap[key].days[r.day_num] = (partMap[key].days[r.day_num] || 0) + Number(r.total_ng);
         });
 
-        const matrix = Object.values(partMap).map(item => {
+        const matrix = Object.values(partMap).sort((a, b) => a.part_name.localeCompare(b.part_name)).map(item => {
             let total = 0;
             const dayData = {};
             for (let d = 1; d <= days; d++) {
                 dayData[`d${d}`] = item.days[d] || 0;
                 total += item.days[d] || 0;
             }
-            return { part_name: item.part_name, part_code: item.part_code, product_id: item.product_id, ...dayData, total };
+            return {
+                part_name: item.part_name,
+                part_code: item.part_code,
+                product_id: item.product_id,
+                sources: Array.from(item.sources),
+                ...dayData,
+                total
+            };
         });
 
-        return res.json({ success: true, data: serialize(matrix), meta: { year: y, month: m, days } });
+        return res.json({
+            success: true,
+            data: serialize(matrix),
+            meta: {
+                year: y,
+                month: m,
+                days,
+                summary: serialize({
+                    total_ng_value: dispSummary?.total_ng_value || 0,
+                    pending_disposals: Number(dispSummary?.pending_count || 0),
+                    in_progress_disposals: Number(dispSummary?.in_progress_count || 0),
+                    completed_disposals: Number(dispSummary?.completed_count || 0),
+                    crusher_batches: Number(crusherSummary?.crusher_batches || 0),
+                    total_regrind_kg: crusherSummary?.total_regrind_kg || 0,
+                    total_regrind_value: crusherSummary?.total_regrind_value || 0,
+                    total_yield_loss_value: crusherSummary?.total_yield_loss_value || 0
+                })
+            }
+        });
     } catch (error) {
         res.status(500).json({ success: false, message: error.message });
     }
@@ -203,10 +271,17 @@ exports.getControlStockWHFG = async (req, res) => {
         // Get FG warehouse ID (Gudang Finished Goods = id 3)
         const FG_WAREHOUSE_ID = 3;
 
-        // Current stock per product in FG warehouse
+        // Current stock per product in FG warehouse (OK + NG/Hold/Quarantine)
         const [stockRows] = await db.query(`
             SELECT pl.product_id, p.product_name, p.product_code,
                    COALESCE(pl.stock, 0) as current_stock,
+                   COALESCE((
+                       SELECT SUM(ws.qty_stock)
+                       FROM warehouse_stocks ws
+                       WHERE ws.product_id = pl.product_id
+                         AND ws.warehouse_id = pl.warehouse_id
+                         AND ws.stock_condition IN ('NG', 'Hold', 'Quarantine')
+                   ), 0) as ng_quarantine_stock,
                    COALESCE(pl.min_qty, 0) as min_qty,
                    COALESCE(pl.max_qty, 0) as max_qty
             FROM product_locations pl
@@ -284,6 +359,7 @@ exports.getControlStockWHFG = async (req, res) => {
                 product_name: item.product_name,
                 product_code: item.product_code,
                 current_stock: Number(item.current_stock),
+                ng_quarantine_stock: Number(item.ng_quarantine_stock || 0),
                 min_qty: Number(item.min_qty),
                 max_qty: Number(item.max_qty),
                 ...dayDataForward

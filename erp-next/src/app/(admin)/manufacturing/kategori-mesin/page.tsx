@@ -81,24 +81,15 @@ export default function KategoriMesinPage() {
   const fetchCategories = async () => {
     setLoading(true);
     try {
-      const res = await api.express.get("/manufacturing/machine-categories").catch(() => null);
-      if (res && res.data && res.data.success && Array.isArray(res.data.data) && res.data.data.length > 0) {
+      const res = await api.express.get("/manufacturing/machine-categories");
+      if (res && res.data && res.data.success && Array.isArray(res.data.data)) {
         setCategories(res.data.data);
-        localStorage.setItem("erp_epu_machine_categories", JSON.stringify(res.data.data));
       } else {
-        const stored = localStorage.getItem("erp_epu_machine_categories");
-        if (stored) {
-          setCategories(JSON.parse(stored));
-        } else {
-          setCategories(mockCategories);
-          localStorage.setItem("erp_epu_machine_categories", JSON.stringify(mockCategories));
-        }
+        setCategories([]);
       }
     } catch (err) {
       console.error("Error fetching categories:", err);
-      const stored = localStorage.getItem("erp_epu_machine_categories");
-      if (stored) setCategories(JSON.parse(stored));
-      else setCategories(mockCategories);
+      setCategories([]);
     } finally {
       setLoading(false);
     }

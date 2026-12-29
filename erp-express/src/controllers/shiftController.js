@@ -15,17 +15,23 @@ exports.getShifts = async (req, res) => {
 };
 
 exports.createShift = async (req, res) => {
-    const { name, start_time, end_time, description, is_active } = req.body;
+    const { name, start_time, end_time, effective_hours, non_effective_hours, default_work_hour_type, description, is_active } = req.body;
     try {
         if (!name || !start_time || !end_time) {
             return res.status(400).json({ success: false, message: 'Name, start time, and end time are required' });
         }
+        const effHrs = effective_hours !== undefined && effective_hours !== '' ? Number(effective_hours) : 7.00;
+        const nonEffHrs = non_effective_hours !== undefined && non_effective_hours !== '' ? Number(non_effective_hours) : 8.00;
+        const defType = default_work_hour_type === '8_overlaps' ? '8_overlaps' : '7_efektif';
         await db.execute(
-            'INSERT INTO shifts (name, start_time, end_time, description, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, NOW(), NOW())',
+            'INSERT INTO shifts (name, start_time, end_time, effective_hours, non_effective_hours, default_work_hour_type, description, is_active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NOW(), NOW())',
             [
                 name.trim(),
                 start_time.trim(),
                 end_time.trim(),
+                effHrs,
+                nonEffHrs,
+                defType,
                 description || null,
                 is_active !== undefined ? (is_active ? 1 : 0) : 1
             ]
@@ -38,17 +44,23 @@ exports.createShift = async (req, res) => {
 
 exports.updateShift = async (req, res) => {
     const { id } = req.params;
-    const { name, start_time, end_time, description, is_active } = req.body;
+    const { name, start_time, end_time, effective_hours, non_effective_hours, default_work_hour_type, description, is_active } = req.body;
     try {
         if (!name || !start_time || !end_time) {
             return res.status(400).json({ success: false, message: 'Name, start time, and end time are required' });
         }
+        const effHrs = effective_hours !== undefined && effective_hours !== '' ? Number(effective_hours) : 7.00;
+        const nonEffHrs = non_effective_hours !== undefined && non_effective_hours !== '' ? Number(non_effective_hours) : 8.00;
+        const defType = default_work_hour_type === '8_overlaps' ? '8_overlaps' : '7_efektif';
         await db.execute(
-            'UPDATE shifts SET name = ?, start_time = ?, end_time = ?, description = ?, is_active = ?, updated_at = NOW() WHERE id = ?',
+            'UPDATE shifts SET name = ?, start_time = ?, end_time = ?, effective_hours = ?, non_effective_hours = ?, default_work_hour_type = ?, description = ?, is_active = ?, updated_at = NOW() WHERE id = ?',
             [
                 name.trim(),
                 start_time.trim(),
                 end_time.trim(),
+                effHrs,
+                nonEffHrs,
+                defType,
                 description || null,
                 is_active ? 1 : 0,
                 id

@@ -33,12 +33,14 @@ export default function usePermission() {
             if (userStr) {
                 try {
                     const parsedUser = JSON.parse(userStr);
-                    setUser(parsedUser);
+                    setUser((prev) =>
+                        prev && JSON.stringify(prev) === JSON.stringify(parsedUser) ? prev : parsedUser
+                    );
                 } catch (e) {
                     console.error("Failed to parse user from localStorage", e);
                 }
             } else {
-                setUser(null);
+                setUser((prev) => (prev === null ? prev : null));
             }
         }
         setLoading(false);
@@ -59,8 +61,14 @@ export default function usePermission() {
                 }
                 if (res?.data?.user) {
                     const freshUser = res.data.user;
-                    setUser(freshUser);
-                    localStorage.setItem("user", JSON.stringify(freshUser));
+                    const freshStr = JSON.stringify(freshUser);
+                    const existingStr = localStorage.getItem("user");
+                    if (existingStr !== freshStr) {
+                        localStorage.setItem("user", freshStr);
+                    }
+                    setUser((prev) =>
+                        prev && JSON.stringify(prev) === freshStr ? prev : freshUser
+                    );
                 }
             } catch (err) {
                 // Silently fallback to cached localStorage user

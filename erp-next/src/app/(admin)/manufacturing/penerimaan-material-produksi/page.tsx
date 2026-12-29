@@ -52,7 +52,7 @@ export default function PenerimaanMaterialProduksiPage() {
     try {
       const res = await api.express.get("/internal-transfers", {
         params: {
-          transfer_type: "STORE_TO_PROD",
+          transfer_type: "PREP_TO_PROD,STORE_TO_PROD",
           status: statusFilter,
           search
         }

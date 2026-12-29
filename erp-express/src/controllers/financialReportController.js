@@ -75,11 +75,12 @@ exports.getSalesReport = async (req, res) => {
 
 exports.getStockReport = async (req, res) => {
     try {
-        const { warehouse_id, category_id, search } = req.query;
+        const { warehouse_id, category_id, search, condition } = req.query;
         let q = `
             SELECT ws.id, ws.product_id, ws.warehouse_id, ws.qty_stock, ws.hpp,
-                   p.product_code, p.product_name, p.product_unit, p.product_price, p.product_cost, p.product_stock_alert,
-                   w.name AS warehouse_name, w.code AS warehouse_code,
+                   COALESCE(ws.stock_condition, 'OK') AS stock_condition,
+                   p.product_code, p.product_name, p.product_unit, p.product_price, p.purchase_price, p.product_stock_alert,
+                   w.name AS warehouse_name, w.code AS warehouse_code, w.short_name AS warehouse_short_name,
                    c.category_name, s.supplier_name
             FROM warehouse_stocks ws
             JOIN products p ON ws.product_id = p.id
@@ -91,36 +92,53 @@ exports.getStockReport = async (req, res) => {
         const params = [];
         if (warehouse_id) { q += ` AND ws.warehouse_id = ?`; params.push(Number(warehouse_id)); }
         if (category_id) { q += ` AND p.category_id = ?`; params.push(Number(category_id)); }
+        if (condition && condition !== 'all') { q += ` AND COALESCE(ws.stock_condition, 'OK') = ?`; params.push(condition); }
         if (search) { q += ` AND (p.product_code LIKE ? OR p.product_name LIKE ?)`; params.push(`%${search}%`, `%${search}%`); }
-        q += ` ORDER BY w.name ASC, p.product_name ASC`;
+        q += ` ORDER BY w.name ASC, p.product_name ASC, (COALESCE(ws.stock_condition, 'OK') = 'OK') DESC`;
 
         const [rows] = await db.query(q, params);
         const items = rows.map(r => {
             const qty = accountingService.toNum(r.qty_stock);
-            const unitCost = accountingService.toNum(r.hpp) || accountingService.toNum(r.product_cost) || accountingService.toNum(r.product_price);
+            const unitCost = accountingService.toNum(r.hpp) || accountingService.toNum(r.purchase_price) || accountingService.toNum(r.product_price);
             const stockValue = accountingService.round2(qty * unitCost);
             return { ...r, qty_stock: qty, unit_cost: unitCost, stock_value: stockValue };
         });
 
-        const totalQty = accountingService.round2(items.reduce((s, r) => s + r.qty_stock, 0));
-        const totalValue = accountingService.round2(items.reduce((s, r) => s + r.stock_value, 0));
-        const lowStockCount = items.filter(r => r.qty_stock <= accountingService.toNum(r.product_stock_alert)).length;
+        const okItems = items.filter(r => (r.stock_condition || 'OK') === 'OK');
+        const ngItems = items.filter(r => r.stock_condition === 'NG' || r.stock_condition === 'Quarantine');
 
-        // Also summarize per warehouse
+        const totalQty = accountingService.round2(okItems.reduce((s, r) => s + r.qty_stock, 0));
+        const totalValue = accountingService.round2(okItems.reduce((s, r) => s + r.stock_value, 0));
+        const totalNgQty = accountingService.round2(ngItems.reduce((s, r) => s + r.qty_stock, 0));
+        const totalNgValue = accountingService.round2(ngItems.reduce((s, r) => s + r.stock_value, 0));
+        const lowStockCount = okItems.filter(r => r.qty_stock <= accountingService.toNum(r.product_stock_alert)).length;
+
         const byWarehouseMap = new Map();
         for (const r of items) {
             const key = r.warehouse_name || 'Gudang Utama';
-            if (!byWarehouseMap.has(key)) byWarehouseMap.set(key, { warehouse_name: key, sku_count: 0, total_qty: 0, total_value: 0 });
+            if (!byWarehouseMap.has(key)) byWarehouseMap.set(key, { warehouse_name: key, sku_count: 0, total_qty: 0, total_value: 0, total_ng_qty: 0, total_ng_value: 0 });
             const w = byWarehouseMap.get(key);
             w.sku_count += 1;
-            w.total_qty = accountingService.round2(w.total_qty + r.qty_stock);
-            w.total_value = accountingService.round2(w.total_value + r.stock_value);
+            if ((r.stock_condition || 'OK') === 'OK') {
+                w.total_qty = accountingService.round2(w.total_qty + r.qty_stock);
+                w.total_value = accountingService.round2(w.total_value + r.stock_value);
+            } else {
+                w.total_ng_qty = accountingService.round2(w.total_ng_qty + r.qty_stock);
+                w.total_ng_value = accountingService.round2(w.total_ng_value + r.stock_value);
+            }
         }
 
         res.json({
             success: true,
             data: serialize({
-                summary: { total_sku: items.length, total_qty: totalQty, total_value: totalValue, low_stock_count: lowStockCount },
+                summary: {
+                    total_sku: items.length,
+                    total_qty: totalQty,
+                    total_value: totalValue,
+                    total_ng_qty: totalNgQty,
+                    total_ng_value: totalNgValue,
+                    low_stock_count: lowStockCount
+                },
                 by_warehouse: Array.from(byWarehouseMap.values()),
                 items
             })
